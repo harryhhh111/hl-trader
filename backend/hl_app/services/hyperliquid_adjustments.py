@@ -47,6 +47,15 @@ def _leg_indices(value: list[int] | None) -> list[int]:
     return sorted(value)
 
 
+def _with_target_leg_weights(descriptor: dict, value: list[str] | None) -> dict:
+    if value is None:
+        return descriptor
+    if not pairs_service._target_weights_match(value, value):
+        raise AdjustmentError(422, "target_leg_weights 必须在 (0, 1] 内，且至少一腿为 1")
+    weights = [format(Decimal(item).normalize(), "f") for item in value]
+    return {**descriptor, "target_leg_weights": weights}
+
+
 def _slippage(value: int) -> int:
     if type(value) is not int or not 1 <= value <= 50:
         raise AdjustmentError(422, "最大滑点必须为 1–50 个基点")
@@ -75,11 +84,21 @@ def _resolve(url: str, pair_id: str, account_address: str, config_revision: str,
     descriptor = next((item for item in descriptors if item["id"] == pair_id), None)
     if descriptor is None:
         raise AdjustmentError(404, f"未知或停用的 pair: {pair_id}")
-    active = accounts_service.apply_active_accounts(url, [descriptor], owner_account_id)[0]
+    active_descriptors = accounts_service.apply_active_accounts(url, descriptors, owner_account_id)
+    active = next(item for item in active_descriptors if item["id"] == pair_id)
     expected = active["account_address"]
     supplied = accounts_service.normalize_address(account_address)
     if expected is None or supplied != expected:
         raise AdjustmentError(409, "当前账户已变化，请刷新页面后重新预览")
+    conflicts = pairs_service.shared_market_conflicts(active_descriptors, pair_id, supplied)
+    if conflicts:
+        pairs = "、".join([pair_id, *(item["pair_id"] for item in conflicts)])
+        coins = "、".join(sorted({coin for item in conflicts for coin in item["coins"]}))
+        raise AdjustmentError(
+            409,
+            f"同一账户的 {coins} 交易市场由多个 Pair 共用（{pairs}）；"
+            "策略分账与组合调仓尚未启用，拒绝继续",
+        )
     return active, supplied
 
 
@@ -160,8 +179,11 @@ def _base_argv(
     argv = [
         binary, "--config", config, command, "--pair", descriptor["id"],
         "--address", account, "--notional", _decimal_arg(target),
-        "--max-notional", _decimal_arg(_maximum()), "--max-slippage-bps", str(_slippage(max_slippage_bps)), "--json",
+        "--max-notional", _decimal_arg(_maximum()), "--max-slippage-bps", str(_slippage(max_slippage_bps)),
+        "--active-accounts-checked", "--json",
     ]
+    for weight in descriptor["target_leg_weights"]:
+        argv.extend(["--target-leg-weight", weight])
     if selected != [0, 1]:
         for index in selected:
             argv.extend(["--leg-index", str(index)])
@@ -196,6 +218,7 @@ def preview(
     url: str, pair_id: str, account_address: str, config_revision: str, target_notional: str,
     owner_account_id: int | None = None, leg_indices: list[int] | None = None,
     max_slippage_bps: int = 5,
+    target_leg_weights: list[str] | None = None,
 ) -> dict:
     max_slippage_bps = _slippage(max_slippage_bps)
     target = _decimal(target_notional, "基准目标名义")
@@ -203,6 +226,7 @@ def preview(
         raise AdjustmentError(422, "基准目标名义必须在 0 到 1000000 USD 之间")
     selected = _leg_indices(leg_indices)
     descriptor, account = _resolve(url, pair_id, account_address, config_revision, owner_account_id)
+    descriptor = _with_target_leg_weights(descriptor, target_leg_weights)
     if selected == [0, 1]:
         report = _run(descriptor, account, target, execute=False, max_slippage_bps=max_slippage_bps)
     else:
@@ -223,6 +247,7 @@ def execute(
     owner_account_id: int | None = None,
     leg_indices: list[int] | None = None,
     max_slippage_bps: int = 5,
+    target_leg_weights: list[str] | None = None,
 ) -> dict:
     max_slippage_bps = _slippage(max_slippage_bps)
     target = _decimal(target_notional, "基准目标名义")
@@ -232,6 +257,7 @@ def execute(
         raise AdjustmentError(422, "确认金额必须与基准目标名义完全一致")
     selected = _leg_indices(leg_indices)
     descriptor, account = _resolve(url, pair_id, account_address, config_revision, owner_account_id)
+    descriptor = _with_target_leg_weights(descriptor, target_leg_weights)
     try:
         if selected == [0, 1]:
             return _run(descriptor, account, target, execute=True, max_slippage_bps=max_slippage_bps)
@@ -257,6 +283,7 @@ def prepare_browser(
     owner_account_id: int | None = None,
     leg_indices: list[int] | None = None,
     max_slippage_bps: int = 5,
+    target_leg_weights: list[str] | None = None,
 ) -> dict:
     max_slippage_bps = _slippage(max_slippage_bps)
     target = _decimal(target_notional, "基准目标名义")
@@ -264,6 +291,7 @@ def prepare_browser(
         raise AdjustmentError(422, "基准目标名义必须在 0 到 1000000 USD 之间")
     selected = _leg_indices(leg_indices)
     descriptor, account = _resolve(url, pair_id, account_address, config_revision, owner_account_id)
+    descriptor = _with_target_leg_weights(descriptor, target_leg_weights)
     signer = _browser_signer(account, expected_signer)
     argv = _base_argv(descriptor, account, target, "adjust-prepare", selected, max_slippage_bps)
     argv.extend(["--state-dir", _state_dir(), "--signer", signer])
@@ -310,6 +338,7 @@ def submit_browser(
     owner_account_id: int | None = None,
     leg_indices: list[int] | None = None,
     max_slippage_bps: int = 5,
+    target_leg_weights: list[str] | None = None,
 ) -> dict:
     max_slippage_bps = _slippage(max_slippage_bps)
     target = _decimal(target_notional, "基准目标名义")
@@ -317,6 +346,7 @@ def submit_browser(
         raise AdjustmentError(422, "基准目标名义必须在 0 到 1000000 USD 之间")
     selected = _leg_indices(leg_indices)
     descriptor, account = _resolve(url, pair_id, account_address, config_revision, owner_account_id)
+    descriptor = _with_target_leg_weights(descriptor, target_leg_weights)
     signer = _browser_signer(account, expected_signer)
     checked = _validated_signatures(signatures)
     if (

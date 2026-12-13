@@ -69,6 +69,9 @@ export const sessionApi = {
 
 export const hyperliquidPairsApi = {
   directory: () => apiFetch<import("@/lib/types/hyperliquid").HlPairDirectory>("/api/v1/hyperliquid/pairs"),
+  portfolioExposure: () => apiFetch<import("@/lib/types/hyperliquid").HlPortfolioExposure>(
+    "/api/v1/hyperliquid/portfolio/exposure",
+  ),
   pairDashboard: (pairId: string) => apiFetch<import("@/lib/types/hyperliquid").HlPairSnapshot>(
     `/api/v1/hyperliquid/pairs/${encodeURIComponent(pairId)}/dashboard`,
   ),
@@ -194,6 +197,7 @@ export const hyperliquidPairsApi = {
     account_address: string;
     config_revision: string;
     leg_indices?: number[];
+    target_leg_weights?: [string, string];
     max_slippage_bps?: number;
   }) => apiFetch<import("@/lib/types/hyperliquid").HlAdjustmentReport>(
     `/api/v1/hyperliquid/pairs/${encodeURIComponent(pairId)}/adjustments/preview`,
@@ -204,6 +208,7 @@ export const hyperliquidPairsApi = {
     account_address: string;
     config_revision: string;
     leg_indices?: number[];
+    target_leg_weights?: [string, string];
     max_slippage_bps?: number;
     confirmation: string;
   }) => apiFetch<import("@/lib/types/hyperliquid").HlAdjustmentReport>(
@@ -215,6 +220,7 @@ export const hyperliquidPairsApi = {
     account_address: string;
     config_revision: string;
     leg_indices?: number[];
+    target_leg_weights?: [string, string];
     max_slippage_bps?: number;
     expected_signer: string;
   }) => apiFetch<import("@/lib/types/hyperliquid").HlAdjustmentReport>(
@@ -226,6 +232,7 @@ export const hyperliquidPairsApi = {
     account_address: string;
     config_revision: string;
     leg_indices?: number[];
+    target_leg_weights?: [string, string];
     max_slippage_bps?: number;
     expected_signer: string;
     action_id: string;
@@ -269,6 +276,7 @@ export const hyperliquidPairsApi = {
     account_address: string;
     config_revision: string;
     leg_indices?: number[];
+    target_leg_weights?: [string, string];
     max_slippage_bps?: number;
     request_id: string;
     wallet_version: number;
@@ -281,6 +289,7 @@ export const hyperliquidPairsApi = {
     account_address: string;
     config_revision: string;
     leg_indices?: number[];
+    target_leg_weights?: [string, string];
     max_slippage_bps?: number;
     request_id: string;
     wallet_version: number;

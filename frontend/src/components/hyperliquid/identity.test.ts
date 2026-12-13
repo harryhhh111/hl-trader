@@ -59,3 +59,20 @@ test('dex 不同即拒绝', () => {
 test('pair id 不同即拒绝', () => {
   assert.equal(snapshotIdentityMatches(withPair({ ...DESCRIPTOR, id: 'hype-btc' }), 'rev1', DESCRIPTOR), false);
 });
+
+test('混合 Pair 必须匹配逐腿资产类型和 token_id', () => {
+  const mixed: HlPairDescriptor = {
+    ...DESCRIPTOR, id: 'btc-mstr', dex: '', coins: ['UBTC', 'xyz:MSTR'],
+    legs: [
+      { kind: 'spot', dex: '', coin: 'UBTC', quote: 'USDC', token_id: '0x8f254b963e8468305d409b33aa137c67' },
+      { kind: 'perp', dex: 'xyz', coin: 'xyz:MSTR' },
+    ],
+  };
+  assert.equal(snapshotIdentityMatches(withPair(mixed), 'rev1', mixed), true);
+  const changed = withPair({
+    ...mixed,
+    legs: [{ ...mixed.legs![0], token_id: '0x' + '1'.repeat(32) }, mixed.legs![1]],
+  });
+  assert.equal(snapshotIdentityMatches(changed, 'rev1', mixed), false);
+  assert.equal(snapshotIdentityMatches(withPair({ ...mixed, legs: undefined }), 'rev1', mixed), false);
+});

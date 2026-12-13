@@ -40,6 +40,7 @@ def _payload_hash(
         "pair_id": descriptor["id"],
         "account_address": account,
         "target_notional": adjustments._decimal_arg(target),
+        "target_leg_weights": descriptor["target_leg_weights"],
         "config_revision": config_revision,
         "wallet_version": wallet_version,
         "leg_indices": leg_indices,
@@ -148,6 +149,7 @@ def preview_managed(
     session: SessionInfo,
     leg_indices: list[int] | None = None,
     max_slippage_bps: int = 5,
+    target_leg_weights: list[str] | None = None,
 ) -> dict:
     max_slippage_bps = adjustments._slippage(max_slippage_bps)
     request_id = _request_id(request_id)
@@ -156,6 +158,7 @@ def preview_managed(
     target = adjustments._decimal(target_notional, "基准目标名义")
     selected = adjustments._leg_indices(leg_indices)
     descriptor, account = adjustments._resolve(url, pair_id, account_address, config_revision, session.account_id)
+    descriptor = adjustments._with_target_leg_weights(descriptor, target_leg_weights)
     payload_hash = _payload_hash(descriptor, account, target, config_revision, wallet_version, selected, max_slippage_bps)
     with connect(url, cursor_factory=RealDictCursor) as conn:
         with conn.cursor() as cursor:
@@ -168,10 +171,14 @@ def preview_managed(
             if wallets._active_execution(cursor, descriptor["network"], pair_id, account):
                 raise wallets.WalletError(409, "存在执行中或待核对的调仓，请完成核对后再预览")
     if selected == [0, 1]:
-        report = adjustments.preview(url, pair_id, account, config_revision, target_notional, session.account_id, max_slippage_bps=max_slippage_bps)
+        report = adjustments.preview(
+            url, pair_id, account, config_revision, target_notional, session.account_id,
+            max_slippage_bps=max_slippage_bps, target_leg_weights=target_leg_weights,
+        )
     else:
         report = adjustments.preview(
-            url, pair_id, account, config_revision, target_notional, session.account_id, selected, max_slippage_bps=max_slippage_bps,
+            url, pair_id, account, config_revision, target_notional, session.account_id, selected,
+            max_slippage_bps=max_slippage_bps, target_leg_weights=target_leg_weights,
         )
     preview_hash = _preview_hash(report)
     report.update({
@@ -272,6 +279,7 @@ def execute_managed(
     session: SessionInfo,
     leg_indices: list[int] | None = None,
     max_slippage_bps: int = 5,
+    target_leg_weights: list[str] | None = None,
 ) -> tuple[dict, int]:
     max_slippage_bps = adjustments._slippage(max_slippage_bps)
     request_id = _request_id(request_id)
@@ -280,6 +288,7 @@ def execute_managed(
         raise wallets.WalletError(422, "确认金额必须与基准目标名义完全一致")
     selected = adjustments._leg_indices(leg_indices)
     descriptor, account = adjustments._resolve(url, pair_id, account_address, config_revision, session.account_id)
+    descriptor = adjustments._with_target_leg_weights(descriptor, target_leg_weights)
     payload_hash = _payload_hash(descriptor, account, target, config_revision, wallet_version, selected, max_slippage_bps)
     with connect(url, cursor_factory=RealDictCursor) as conn:
         with conn.cursor() as cursor:

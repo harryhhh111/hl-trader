@@ -715,6 +715,7 @@ mod tests {
             available_margin: Decimal::new(80, 0),
             query_time_utc: String::new(),
             open_orders: Vec::new(),
+            spot_balances: Vec::new(),
             positions: vec![crate::hyperliquid::PositionView {
                 coin: LONG_COIN.into(),
                 side: "long",

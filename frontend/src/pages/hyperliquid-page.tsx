@@ -12,6 +12,7 @@ import {
   significantDigits,
 } from '@/components/hyperliquid/format';
 import { snapshotIdentityMatches } from '@/components/hyperliquid/identity';
+import { PortfolioExposure } from '@/components/hyperliquid/portfolio-exposure';
 import {
   hlDirectoryQueryOptions, hlPairQueryOptions, refreshHyperliquid,
 } from '@/components/hyperliquid/queries';
@@ -159,7 +160,7 @@ export function HyperliquidPage() {
   return (
     <div className="space-y-4">
       <PageHeader icon={Flame} title="Hyperliquid"
-        description="多 pair 主网只读看板。各卡片独立加载，互不阻塞；不设置跨 pair 总权益/总收益。">
+        description="基金敞口跨 Pair 合并，Pair 卡片独立加载；不设置跨 pair 总权益/总收益。">
         <Button variant="outline" onClick={() => {
           void refreshHyperliquid(qc).catch(() => undefined);
         }} disabled={directory.isFetching}>
@@ -172,6 +173,9 @@ export function HyperliquidPage() {
       {directory.isError && <p className="text-rose-600" role="alert">目录加载失败:{errorText(directory.error)}{directory.data ? '，显示上次目录与读数。' : ''}</p>}
       {directory.data && directory.data.pairs.length === 0 && (
         <Card><CardContent className="py-10 text-center text-muted-foreground">没有启用的 pair</CardContent></Card>
+      )}
+      {directory.data && (
+        <PortfolioExposure revision={directory.data.config_revision} />
       )}
       {directory.data && directory.data.pairs.length > 0 && (
         <div className="grid gap-4 lg:grid-cols-2">

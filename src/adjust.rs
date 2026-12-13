@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 use alloy::dyn_abi::TypedData;
 use hypersdk::Address;
 use hypersdk::hypercore::api::{Action, ActionRequest};
-use hypersdk::hypercore::{Chain, Cloid, PerpMarket, PrivateKeySigner, Signature};
+use hypersdk::hypercore::{Chain, Cloid, PrivateKeySigner, Signature};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::dashboard::config::{self, DashboardPair};
 use crate::execution_price::{self, DepthCheck};
 use crate::hyperliquid::{
-    AccountView, Adapter, AdapterError, BboView, PlaceOutcome, cloid_hex, find_market, parse_cloid,
+    AccountView, Adapter, AdapterError, BboView, FillView, PlaceOutcome, TradeMarket, cloid_hex,
+    parse_cloid,
 };
 use crate::pair::{self, LegResult, LegSend, send_leg};
 use crate::write_lock::WriteLock;
@@ -63,6 +64,8 @@ pub struct SigningRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdjustmentLeg {
     pub coin: String,
+    #[serde(default = "perp_market_type")]
+    pub market_type: String,
     #[serde(default)]
     pub asset: usize,
     #[serde(default)]
@@ -79,6 +82,8 @@ pub struct AdjustmentLeg {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth: Option<DepthCheck>,
     pub reduce_only: bool,
+    #[serde(default)]
+    pub reduces_position: bool,
     pub cloid: Option<String>,
     pub status: AdjustmentLegStatus,
     pub confirmed_qty: Decimal,
@@ -91,6 +96,16 @@ pub struct AdjustmentLeg {
     pub result: Option<String>,
     pub final_size: Option<Decimal>,
     pub final_notional: Option<Decimal>,
+}
+
+fn perp_market_type() -> String {
+    "perp".into()
+}
+
+impl AdjustmentLeg {
+    pub fn reduces_exposure(&self) -> bool {
+        self.reduces_position || self.reduce_only
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +285,115 @@ fn fill_slippage(mid_px: Decimal, avg_px: Decimal, qty: Decimal, buy: bool) -> (
     (signed / mid_px * Decimal::from(100), signed * qty)
 }
 
+async fn spot_fills_for_report(
+    adapter: &Adapter,
+    account: hypersdk::Address,
+    report: &AdjustmentReport,
+) -> Result<Vec<FillView>, AdjustError> {
+    if !report
+        .legs
+        .iter()
+        .any(|leg| leg.market_type == "spot" && leg.confirmed_qty > Decimal::ZERO)
+    {
+        return Ok(Vec::new());
+    }
+    let created = chrono::DateTime::parse_from_rfc3339(&report.created_at)
+        .map_err(|error| AdjustError::State(format!("调仓时间无法解析: {error}")))?
+        .timestamp_millis()
+        .max(0) as u64;
+    adapter
+        .user_fills_since(account, created.saturating_sub(1000))
+        .await
+        .map_err(AdjustError::from)
+}
+
+fn expected_after_fill(
+    leg: &AdjustmentLeg,
+    start: Decimal,
+    fills: &[FillView],
+) -> Result<(Decimal, Decimal), String> {
+    let signed_fill = if leg.action == "buy" {
+        leg.confirmed_qty
+    } else if leg.action == "sell" {
+        -leg.confirmed_qty
+    } else {
+        Decimal::ZERO
+    };
+    if leg.market_type != "spot" || leg.confirmed_qty.is_zero() {
+        return Ok((start + signed_fill, Decimal::ZERO));
+    }
+    let oid = leg
+        .oid
+        .ok_or_else(|| format!("{} 缺少现货成交订单 ID", leg.coin))?;
+    let matching: Vec<&FillView> = fills.iter().filter(|fill| fill.oid == oid).collect();
+    if matching.is_empty() {
+        return Err(format!("{} 的官方成交记录缺失", leg.coin));
+    }
+    if matching
+        .iter()
+        .any(|fill| fill.buy != (leg.action == "buy"))
+    {
+        return Err(format!("{} 的官方成交方向不一致", leg.coin));
+    }
+    let filled_qty: Decimal = matching.iter().map(|fill| fill.sz).sum();
+    if filled_qty != leg.confirmed_qty {
+        return Err(format!(
+            "{} 官方成交数量 {filled_qty} 与订单确认数量 {} 不一致",
+            leg.coin, leg.confirmed_qty
+        ));
+    }
+    let base_fee: Decimal = matching
+        .iter()
+        .filter(|fill| fill.fee_token == leg.coin)
+        .map(|fill| fill.fee)
+        .sum();
+    if leg.action == "sell" && base_fee > Decimal::ZERO {
+        return Err(format!(
+            "{} 现货卖出收取基础资产手续费，需人工核对余额变化",
+            leg.coin
+        ));
+    }
+    let net_fill = signed_fill
+        - if leg.action == "buy" {
+            base_fee
+        } else {
+            Decimal::ZERO
+        };
+    Ok((start + net_fill, base_fee))
+}
+
+async fn reconcile_report_positions(
+    adapter: &Adapter,
+    request: &AdjustRequest<'_>,
+    report: &mut AdjustmentReport,
+    start_positions: [Decimal; 2],
+    actual: &AccountView,
+) -> Result<(), String> {
+    let fills = spot_fills_for_report(adapter, request.account, report)
+        .await
+        .map_err(|error| format!("成交后无法读取现货手续费记录: {error}"))?;
+    for (index, start) in start_positions.iter().enumerate() {
+        let leg = &mut report.legs[index];
+        let (expected, base_fee) = expected_after_fill(leg, *start, &fills)?;
+        let actual_size = signed_position(actual, &leg.coin);
+        if actual_size != expected {
+            return Err(format!(
+                "{} 实际持仓 {actual_size} 与已确认动作推导值 {expected} 不一致",
+                leg.coin
+            ));
+        }
+        if base_fee > Decimal::ZERO {
+            report.diagnostics.push(format!(
+                "{} 现货买入已按官方成交记录扣除基础资产手续费 {base_fee}",
+                leg.coin
+            ));
+        }
+        leg.final_size = Some(actual_size.abs());
+        leg.final_notional = Some(actual_size.abs() * leg.mid_px);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 pub struct AdjustmentQuoteLeg {
     pub coin: String,
@@ -289,15 +413,49 @@ pub struct AdjustmentQuote {
     pub legs: Vec<AdjustmentQuoteLeg>,
 }
 
+fn is_transient_null_response(error: &AdjustError) -> bool {
+    matches!(
+        error,
+        AdjustError::Adapter(AdapterError::BadResponse(message))
+            if message.contains("invalid type: null")
+    )
+}
+
+async fn with_null_response_retry<T, F, Fut>(mut operation: F) -> Result<T, AdjustError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, AdjustError>>,
+{
+    let first = operation().await;
+    if first.as_ref().is_err_and(is_transient_null_response) {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        return operation().await;
+    }
+    first
+}
+
 pub async fn collect_adjustment_quote(
     adapter: &Adapter,
     pair: &DashboardPair,
     config_path: &Path,
     config_revision: &str,
 ) -> Result<AdjustmentQuote, AdjustError> {
+    with_null_response_retry(|| {
+        collect_adjustment_quote_once(adapter, pair, config_path, config_revision)
+    })
+    .await
+}
+
+async fn collect_adjustment_quote_once(
+    adapter: &Adapter,
+    pair: &DashboardPair,
+    config_path: &Path,
+    config_revision: &str,
+) -> Result<AdjustmentQuote, AdjustError> {
     let mut legs = Vec::with_capacity(2);
-    for coin in &pair.descriptor.coins {
-        let book = adapter.bbo(coin).await?;
+    let markets = adapter.trade_markets(&pair.descriptor).await?;
+    for (coin, market) in pair.descriptor.coins.iter().zip(markets.iter()) {
+        let book = adapter.bbo(market.api_coin()).await?;
         let mid = mid(&book, coin)?;
         let book_time = chrono::DateTime::from_timestamp_millis(book.time_ms as i64)
             .ok_or_else(|| AdjustError::Refused(format!("{coin} 盘口时间非法")))?
@@ -372,7 +530,7 @@ fn check_prior(store: &AdjustStore, request: &AdjustRequest<'_>) -> Result<(), A
 
 struct Plan {
     report: AdjustmentReport,
-    markets: [PerpMarket; 2],
+    markets: [TradeMarket; 2],
     start_positions: [Decimal; 2],
 }
 
@@ -400,14 +558,14 @@ async fn build_plan(
     let target_notionals = descriptor
         .target_leg_weights
         .map(|weight| request.target_notional * weight);
-    let dex = (!descriptor.dex.is_empty()).then_some(descriptor.dex.as_str());
-    let account = adapter.account_for(request.account, dex).await?;
+    let markets = adapter.trade_markets(descriptor).await?;
+    let account = adapter.pair_account(request.account, descriptor).await?;
     let coins = &descriptor.coins;
-    if account
-        .open_orders
-        .iter()
-        .any(|order| coins.contains(&order.coin))
-    {
+    if account.open_orders.iter().any(|order| {
+        markets
+            .iter()
+            .any(|market| market.matches_order_coin(&order.coin))
+    }) {
         return Err(AdjustError::Refused(
             "当前账户在目标两腿仍有挂单，请先处理挂单再调仓".into(),
         ));
@@ -422,19 +580,15 @@ async fn build_plan(
             coins[0], coins[1]
         )));
     }
-    let markets = adapter.perp_markets_for(dex).await?;
-    let first_market = find_market(&markets, &coins[0])?.clone();
-    let second_market = find_market(&markets, &coins[1])?.clone();
-    let markets = [first_market, second_market];
-    if markets.iter().any(|market| market.delisted) {
+    if markets.iter().any(TradeMarket::delisted) {
         return Err(AdjustError::Refused("目标市场已退市，拒绝调仓".into()));
     }
 
     let mut legs = Vec::with_capacity(2);
     for index in 0..2 {
         let market = &markets[index];
-        let book = adapter.order_book(&market.name).await?;
-        let mid = mid(&book.bbo(), &market.name)?;
+        let book = adapter.order_book(market.api_coin()).await?;
+        let mid = mid(&book.bbo(), market.coin())?;
         let current_signed = start_positions[index];
         let current_size = current_signed.abs();
         let selected = request.leg_indices[index];
@@ -442,11 +596,11 @@ async fn build_plan(
         if selected && target_notional > Decimal::ZERO && target_notional < Decimal::TEN {
             return Err(AdjustError::Refused(format!(
                 "{} 按目标权重计算的名义低于 10 USD",
-                market.name
+                market.coin()
             )));
         }
         let target_size = if selected {
-            pair::floor_qty(target_notional / mid, market.sz_decimals)
+            pair::floor_qty(target_notional / mid, market.sz_decimals())
         } else {
             current_size
         };
@@ -456,29 +610,32 @@ async fn build_plan(
         {
             return Err(AdjustError::Refused(format!(
                 "{} 按市场精度换算后低于最小名义，无法达到目标",
-                market.name
+                market.coin()
             )));
         }
         let delta = target_size - current_size;
-        let (mut action, mut order_qty, reduce_only) = if delta > Decimal::ZERO {
+        let (mut action, mut order_qty, reduces_position) = if delta > Decimal::ZERO {
             (if index == 0 { "buy" } else { "sell" }, delta, false)
         } else if delta < Decimal::ZERO {
             (if index == 0 { "sell" } else { "buy" }, -delta, true)
         } else {
             ("none", Decimal::ZERO, false)
         };
+        let reduce_only = reduces_position && market.kind() == config::LegKind::Perp;
         let mut protect = if order_qty > Decimal::ZERO {
             execution_price::limit_price(market, action == "buy", mid, request.max_slippage_bps)
                 .map_err(|error| AdjustError::Refused(error.to_string()))?
         } else {
             Decimal::ZERO
         };
-        let mut result =
-            (!selected).then_some(format!("{} 不在本次调仓范围内，保持当前仓位", market.name));
+        let mut result = (!selected).then_some(format!(
+            "{} 不在本次调仓范围内，保持当前仓位",
+            market.coin()
+        ));
         if order_qty > Decimal::ZERO && order_qty * protect < Decimal::TEN {
             result = Some(format!(
                 "{} 的调仓差额低于最小下单名义 10 USD，已跳过该腿",
-                market.name
+                market.coin()
             ));
             action = "none";
             order_qty = Decimal::ZERO;
@@ -504,8 +661,13 @@ async fn build_plan(
             None
         };
         legs.push(AdjustmentLeg {
-            coin: market.name.clone(),
-            asset: market.index,
+            coin: market.coin().to_string(),
+            market_type: match market.kind() {
+                config::LegKind::Spot => "spot",
+                config::LegKind::Perp => "perp",
+            }
+            .into(),
+            asset: market.asset(),
             nonce: None,
             position_side: if index == 0 { "long" } else { "short" }.into(),
             current_size,
@@ -518,6 +680,7 @@ async fn build_plan(
             protect_px: protect,
             depth,
             reduce_only,
+            reduces_position,
             cloid,
             status: if order_qty > Decimal::ZERO {
                 AdjustmentLegStatus::Prepared
@@ -541,7 +704,7 @@ async fn build_plan(
     };
     let diagnostics = [
         format!(
-            "每腿目标名义 = 基准目标 × 配置权重（{}: {}，{}: {}）；数量按市场精度向下取整",
+            "每腿目标名义 = 基准目标 × 本次目标权重（{}: {}，{}: {}）；数量按市场精度向下取整",
             coins[0], descriptor.target_leg_weights[0], coins[1], descriptor.target_leg_weights[1]
         ),
         "IOC 未全部成交、拒单或结果未知时停止后续写操作，不自动追单或反向补偿".into(),
@@ -613,7 +776,16 @@ fn finish_unknown(report: &mut AdjustmentReport, detail: String) {
 }
 
 async fn latest_depth(adapter: &Adapter, leg: &AdjustmentLeg) -> Result<DepthCheck, AdjustError> {
-    let book = adapter.order_book(&leg.coin).await?;
+    let book_coin = if leg.market_type == "spot" {
+        let index = leg
+            .asset
+            .checked_sub(10000)
+            .ok_or_else(|| AdjustError::State("现货资产 ID 非法".into()))?;
+        format!("@{index}")
+    } else {
+        leg.coin.clone()
+    };
+    let book = adapter.order_book(&book_coin).await?;
     execution_price::check_depth(
         &book,
         leg.action == "buy",
@@ -699,7 +871,7 @@ pub async fn run_adjust(
         .legs
         .iter()
         .enumerate()
-        .filter(|(_, leg)| leg.reduce_only && leg.order_qty > Decimal::ZERO)
+        .filter(|(_, leg)| leg.reduces_exposure() && leg.order_qty > Decimal::ZERO)
         .map(|(index, _)| index)
         .collect();
     order_indices.extend(
@@ -707,11 +879,11 @@ pub async fn run_adjust(
             .legs
             .iter()
             .enumerate()
-            .filter(|(_, leg)| !leg.reduce_only && leg.order_qty > Decimal::ZERO)
+            .filter(|(_, leg)| !leg.reduces_exposure() && leg.order_qty > Decimal::ZERO)
             .map(|(index, _)| index),
     );
     for index in order_indices {
-        if !report.legs[index].reduce_only
+        if !report.legs[index].reduces_exposure()
             && let Err(error) =
                 crate::preflight::guard_increase(adapter, request, &report.legs).await
         {
@@ -731,7 +903,7 @@ pub async fn run_adjust(
                 return stop_before_send(
                     &store,
                     report,
-                    format!("{} 发送前刷新盘口失败: {error}", plan.markets[index].name),
+                    format!("{} 发送前刷新盘口失败: {error}", plan.markets[index].coin()),
                 );
             }
         };
@@ -742,7 +914,7 @@ pub async fn run_adjust(
                 report,
                 format!(
                     "{} 按发送前保护价计算低于最小下单名义 10 USD，订单未发送",
-                    plan.markets[index].name
+                    plan.markets[index].coin()
                 ),
             );
         }
@@ -824,9 +996,10 @@ pub async fn run_adjust(
         }
     }
 
-    let dex =
-        (!request.pair.descriptor.dex.is_empty()).then_some(request.pair.descriptor.dex.as_str());
-    let actual = match adapter.account_for(request.account, dex).await {
+    let actual = match adapter
+        .pair_account(request.account, &request.pair.descriptor)
+        .await
+    {
         Ok(account) => account,
         Err(error) => {
             finish_unknown(&mut report, format!("成交后无法核对实际持仓: {error}"));
@@ -834,28 +1007,13 @@ pub async fn run_adjust(
             return Ok(report);
         }
     };
-    for index in 0..2 {
-        let leg = &mut report.legs[index];
-        let signed_fill = if leg.action == "buy" {
-            leg.confirmed_qty
-        } else if leg.action == "sell" {
-            -leg.confirmed_qty
-        } else {
-            Decimal::ZERO
-        };
-        let expected = plan.start_positions[index] + signed_fill;
-        let actual_size = signed_position(&actual, &leg.coin);
-        if actual_size != expected {
-            let coin = leg.coin.clone();
-            finish_unknown(
-                &mut report,
-                format!("{coin} 实际持仓 {actual_size} 与已确认动作推导值 {expected} 不一致"),
-            );
-            save_after_write(&store, &report)?;
-            return Ok(report);
-        }
-        leg.final_size = Some(actual_size.abs());
-        leg.final_notional = Some(actual_size.abs() * leg.mid_px);
+    if let Err(error) =
+        reconcile_report_positions(adapter, request, &mut report, plan.start_positions, &actual)
+            .await
+    {
+        finish_unknown(&mut report, error);
+        save_after_write(&store, &report)?;
+        return Ok(report);
     }
     report.status = AdjustmentStatus::Succeeded;
     report
@@ -1145,14 +1303,15 @@ pub async fn submit_browser_adjustment(
         signed_requests.insert(*index, signed);
     }
 
-    let dex =
-        (!request.pair.descriptor.dex.is_empty()).then_some(request.pair.descriptor.dex.as_str());
-    let account = adapter.account_for(request.account, dex).await?;
-    if account
-        .open_orders
-        .iter()
-        .any(|order| request.pair.descriptor.coins.contains(&order.coin))
-    {
+    let markets = adapter.trade_markets(&request.pair.descriptor).await?;
+    let account = adapter
+        .pair_account(request.account, &request.pair.descriptor)
+        .await?;
+    if account.open_orders.iter().any(|order| {
+        markets
+            .iter()
+            .any(|market| market.matches_order_coin(&order.coin))
+    }) {
         return Err(AdjustError::Refused(
             "签名后目标两腿出现挂单，请处理后重新预览".into(),
         ));
@@ -1175,16 +1334,11 @@ pub async fn submit_browser_adjustment(
             )));
         }
     }
-    let markets = adapter.perp_markets_for(dex).await?;
-    let markets = [
-        find_market(&markets, &report.legs[0].coin)?.clone(),
-        find_market(&markets, &report.legs[1].coin)?.clone(),
-    ];
-    if markets
-        .iter()
-        .enumerate()
-        .any(|(index, market)| market.delisted || market.index != report.legs[index].asset)
-    {
+    if markets.iter().enumerate().any(|(index, market)| {
+        market.delisted()
+            || market.asset() != report.legs[index].asset
+            || market.kind() != request.pair.descriptor.resolved_legs()[index].kind
+    }) {
         return Err(AdjustError::Refused(
             "市场资产 ID 或上市状态已变化，请重新预览并签名".into(),
         ));
@@ -1204,7 +1358,7 @@ pub async fn submit_browser_adjustment(
             .filter(|index| !report.legs[*index].reduce_only),
     );
     for index in execution_order {
-        if !report.legs[index].reduce_only
+        if !report.legs[index].reduces_exposure()
             && let Err(error) =
                 crate::preflight::guard_increase(adapter, request, &report.legs).await
         {
@@ -1224,7 +1378,7 @@ pub async fn submit_browser_adjustment(
                 return stop_before_send(
                     &store,
                     report,
-                    format!("{} 发送前刷新盘口失败: {error}", markets[index].name),
+                    format!("{} 发送前刷新盘口失败: {error}", markets[index].coin()),
                 );
             }
         };
@@ -1294,7 +1448,10 @@ pub async fn submit_browser_adjustment(
         }
     }
 
-    let actual = match adapter.account_for(request.account, dex).await {
+    let actual = match adapter
+        .pair_account(request.account, &request.pair.descriptor)
+        .await
+    {
         Ok(account) => account,
         Err(error) => {
             finish_unknown(&mut report, format!("成交后无法核对实际持仓: {error}"));
@@ -1302,28 +1459,12 @@ pub async fn submit_browser_adjustment(
             return Ok(report);
         }
     };
-    for (index, start) in start_positions.iter().enumerate() {
-        let leg = &mut report.legs[index];
-        let signed_fill = if leg.action == "buy" {
-            leg.confirmed_qty
-        } else if leg.action == "sell" {
-            -leg.confirmed_qty
-        } else {
-            Decimal::ZERO
-        };
-        let expected = *start + signed_fill;
-        let actual_size = signed_position(&actual, &leg.coin);
-        if actual_size != expected {
-            let coin = leg.coin.clone();
-            finish_unknown(
-                &mut report,
-                format!("{coin} 实际持仓 {actual_size} 与已确认动作推导值 {expected} 不一致"),
-            );
-            save_after_write(&store, &report)?;
-            return Ok(report);
-        }
-        leg.final_size = Some(actual_size.abs());
-        leg.final_notional = Some(actual_size.abs() * leg.mid_px);
+    if let Err(error) =
+        reconcile_report_positions(adapter, request, &mut report, start_positions, &actual).await
+    {
+        finish_unknown(&mut report, error);
+        save_after_write(&store, &report)?;
+        return Ok(report);
     }
     report.status = AdjustmentStatus::Succeeded;
     report
@@ -1339,7 +1480,7 @@ mod tests {
     use httpmock::MockServer;
     use std::collections::{HashMap, VecDeque};
     use std::str::FromStr;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1558,6 +1699,178 @@ mod tests {
         )
     }
 
+    async fn mixed_setup(usdc: &str) -> (MockServer, Fixture) {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/info")
+                .body_includes(r#""type":"perpDexs""#);
+            then.status(200).body(r#"[null,{"name":"xyz"}]"#);
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::POST).path("/info").body_includes(r#""type":"spotMeta""#);
+            then.status(200).json_body(serde_json::json!({
+                "universe": [{"name":"@142","index":142,"tokens":[197,0],"isCanonical":false}],
+                "tokens": [
+                    {"name":"USDC","index":0,"tokenId":"0x00000000000000000000000000000000","szDecimals":8,"weiDecimals":8,"evmContract":null},
+                    {"name":"UBTC","index":197,"tokenId":"0x8f254b963e8468305d409b33aa137c67","szDecimals":5,"weiDecimals":10,"evmContract":null,"fullName":"Unit Bitcoin"}
+                ]
+            }));
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::POST).path("/info")
+                .body_includes(r#""type":"meta""#).body_includes(r#""dex":"xyz""#);
+            then.status(200).json_body(serde_json::json!({
+                "universe": [{"szDecimals":3,"name":"xyz:MSTR","maxLeverage":10,"onlyIsolated":true,"marginMode":"noCross"}],
+                "collateralToken":0
+            }));
+        });
+        let spot_filled = Arc::new(AtomicBool::new(false));
+        let perp_filled = Arc::new(AtomicBool::new(false));
+        let filled_flag = spot_filled.clone();
+        let quote = usdc.to_string();
+        server.mock(move |when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/info")
+                .body_includes("spotClearinghouseState");
+            let filled = filled_flag.clone();
+            let quote = quote.clone();
+            then.respond_with(move |_| {
+                let ubtc = if filled.load(Ordering::SeqCst) {
+                    "0.039999"
+                } else {
+                    "0.02"
+                };
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(
+                        serde_json::json!({
+                            "balances": [
+                                {"coin":"UBTC","token":197,"hold":"0","total":ubtc,"entryNtl":"0"},
+                                {"coin":"USDC","token":0,"hold":"0","total":quote,"entryNtl":"0"}
+                            ]
+                        })
+                        .to_string(),
+                    )
+                    .build()
+            });
+        });
+        let filled_flag = perp_filled.clone();
+        server.mock(move |when, then| {
+            when.method(httpmock::Method::POST).path("/info")
+                .body_includes("clearinghouseState").body_includes(r#""dex":"xyz""#);
+            let filled = filled_flag.clone();
+            then.respond_with(move |_| {
+                let size = if filled.load(Ordering::SeqCst) { "-20" } else { "-10" };
+                httpmock::HttpMockResponse::builder().status(200).body(serde_json::json!({
+                    "marginSummary":{"accountValue":"10000","totalNtlPos":"1000","totalRawUsd":"10000","totalMarginUsed":"100"},
+                    "crossMarginSummary":{"accountValue":"10000","totalNtlPos":"1000","totalRawUsd":"10000","totalMarginUsed":"100"},
+                    "crossMaintenanceMarginUsed":"0","withdrawable":"9000","time":1760000000000u64,
+                    "assetPositions":[{"type":"oneWay","position":{
+                        "coin":"xyz:MSTR","szi":size,"leverage":{"type":"isolated","value":3},"entryPx":"100",
+                        "positionValue":"1000","unrealizedPnl":"0","returnOnEquity":"0","liquidationPx":null,
+                        "marginUsed":"100","maxLeverage":10,"cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
+                    }}]
+                }).to_string()).build()
+            });
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/info")
+                .body_includes("frontendOpenOrders");
+            then.status(200).body("[]");
+        });
+        for (coin, bid, ask) in [
+            ("@142", "49999", "50001"),
+            ("xyz:MSTR", "99.999", "100.001"),
+        ] {
+            server.mock(|when, then| {
+                when.method(httpmock::Method::POST).path("/info")
+                    .body_includes(r#""type":"l2Book""#).body_includes(coin);
+                then.status(200).body(format!(
+                    r#"{{"coin":"{coin}","time":{},"snapshot":true,"levels":[[{{"px":"{bid}","sz":"1000","n":1}}],[{{"px":"{ask}","sz":"1000","n":1}}]]}}"#,
+                    crate::hyperliquid::now_epoch_ms().unwrap()
+                ));
+            });
+        }
+        server.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/info")
+                .body_includes("activeAssetData");
+            then.status(200).json_body(serde_json::json!({
+                "user":USER,"coin":"xyz:MSTR","leverage":{"type":"isolated","value":3}
+            }));
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/info")
+                .body_includes("userFillsByTime");
+            let time = crate::hyperliquid::now_epoch_ms().unwrap();
+            then.status(200).json_body(serde_json::json!([
+                {"coin":"@142","px":"50000","sz":"0.01","side":"B","time":time,"startPosition":"0.02","dir":"Buy","closedPnl":"0","hash":"0x1111111111111111111111111111111111111111111111111111111111111111","oid":1,"crossed":true,"fee":"0.0000005","tid":1,"cloid":null,"feeToken":"UBTC"},
+                {"coin":"@142","px":"50000","sz":"0.01","side":"B","time":time,"startPosition":"0.03","dir":"Buy","closedPnl":"0","hash":"0x2222222222222222222222222222222222222222222222222222222222222222","oid":1,"crossed":true,"fee":"0.0000005","tid":2,"cloid":null,"feeToken":"UBTC"}
+            ]));
+        });
+        let spot_flag = spot_filled.clone();
+        server.mock(move |when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/exchange")
+                .body_includes(r#""a":10142"#)
+                .body_includes(r#""r":false"#);
+            let flag = spot_flag.clone();
+            then.respond_with(move |_| {
+                flag.store(true, Ordering::SeqCst);
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(filled(1, "0.02", "50000"))
+                    .build()
+            });
+        });
+        let perp_flag = perp_filled.clone();
+        server.mock(move |when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/exchange")
+                .body_includes(r#""a":110000"#)
+                .body_includes(r#""r":false"#);
+            let flag = perp_flag.clone();
+            then.respond_with(move |_| {
+                flag.store(true, Ordering::SeqCst);
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(filled(2, "10", "100"))
+                    .build()
+            });
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "hltrader-mixed-adjust-{}-{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pairs.json");
+        fs::write(&path, format!(r#"{{"config_version":1,"pairs":[{{"id":"btc-mstr","label":"BTC / MSTR",
+            "enabled":true,"network":"mainnet","dex":"","coins":["UBTC","xyz:MSTR"],
+            "legs":[{{"kind":"spot","dex":"","coin":"UBTC","quote":"USDC","token_id":"0x8f254b963e8468305d409b33aa137c67"}},
+            {{"kind":"perp","dex":"xyz","coin":"xyz:MSTR"}}],"account_address":"{USER}","unlock_anchors":null}}]}}"#)).unwrap();
+        let config = config::load(&path).unwrap();
+        let pair = config.enabled_pair("btc-mstr").unwrap().clone();
+        let books = Arc::new(Mutex::new(HashMap::new()));
+        (
+            server,
+            Fixture {
+                config,
+                pair,
+                path: path.clone(),
+                state_dir: dir.join("state"),
+                leverage: Arc::new(AtomicUsize::new(3)),
+                margin_mode: Arc::new(Mutex::new("isolated".into())),
+                settings_reads: Arc::new(AtomicUsize::new(0)),
+                books,
+            },
+        )
+    }
+
     fn filled(oid: u64, qty: &str, price: &str) -> String {
         format!(
             r#"{{"status":"ok","response":{{"type":"order","data":{{"statuses":[
@@ -1705,6 +2018,133 @@ mod tests {
         .unwrap();
         assert_eq!(result.status, AdjustmentStatus::Succeeded);
         assert_eq!(fixture.settings_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn mixed_spot_perp_executes_without_touching_native_btc_perp() {
+        let (server, fixture) = mixed_setup("10000").await;
+        let native_perp = server.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/info")
+                .body_includes("clearinghouseState")
+                .body_excludes(r#""dex":"xyz""#);
+            then.status(500);
+        });
+        let report = run_adjust(
+            &Adapter::with_base_url(&server.base_url()),
+            Some(&signer()),
+            &fixture.request(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.status, AdjustmentStatus::Succeeded);
+        assert_eq!(report.legs[0].market_type, "spot");
+        assert_eq!(report.legs[0].asset, 10142);
+        assert!(!report.legs[0].reduce_only);
+        assert_eq!(report.legs[0].final_size, Some(Decimal::new(39999, 6)));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("0.000001"))
+        );
+        assert_eq!(report.legs[1].market_type, "perp");
+        assert_eq!(report.legs[1].final_size, Some(Decimal::new(20, 0)));
+        assert_eq!(native_perp.calls(), 0);
+
+        let mut production_leg = report.legs[0].clone();
+        production_leg.confirmed_qty = "0.01049".parse().unwrap();
+        let fill = |size: &str, fee: &str| FillView {
+            coin: "@142".into(),
+            px: "47658".parse().unwrap(),
+            sz: size.parse().unwrap(),
+            buy: true,
+            time_ms: 1,
+            fee: fee.parse().unwrap(),
+            fee_token: "UBTC".into(),
+            closed_pnl: Decimal::ZERO,
+            oid: production_leg.oid.unwrap(),
+        };
+        let fills = vec![fill("0.01", "0.000007"), fill("0.00049", "0.000000343")];
+        let (expected, base_fee) =
+            expected_after_fill(&production_leg, Decimal::ZERO, &fills).unwrap();
+        assert_eq!(expected, "0.010482657".parse().unwrap());
+        assert_eq!(base_fee, "0.000007343".parse().unwrap());
+        assert!(expected_after_fill(&production_leg, Decimal::ZERO, &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn mixed_spot_close_is_reduction_without_perp_reduce_only_flag() {
+        let (server, fixture) = mixed_setup("10000").await;
+        let mut request = fixture.request();
+        request.target_notional = Decimal::ZERO;
+        let report = run_adjust(
+            &Adapter::with_base_url(&server.base_url()),
+            None,
+            &request,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.legs[0].action, "sell");
+        assert!(report.legs[0].reduces_position);
+        assert!(!report.legs[0].reduce_only);
+        assert_eq!(report.legs[1].action, "buy");
+        assert!(report.legs[1].reduce_only);
+    }
+
+    #[tokio::test]
+    async fn insufficient_spot_quote_blocks_before_any_exchange_write() {
+        let (server, fixture) = mixed_setup("100").await;
+        let exchange = server.mock(|when, then| {
+            when.method(httpmock::Method::POST).path("/exchange");
+            then.status(500);
+        });
+        let error = run_adjust(
+            &Adapter::with_base_url(&server.base_url()),
+            Some(&signer()),
+            &fixture.request(),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("现货 USDC 可用余额"));
+        assert_eq!(exchange.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn transient_null_quote_response_is_retried_once() {
+        let calls = AtomicUsize::new(0);
+        let result = with_null_response_retry(|| {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if attempt == 1 {
+                    Err(AdjustError::Adapter(AdapterError::BadResponse(
+                        "invalid type: null, expected a sequence".into(),
+                    )))
+                } else {
+                    Ok(attempt)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let calls = AtomicUsize::new(0);
+        let other = with_null_response_retry(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Err::<usize, _>(AdjustError::Adapter(AdapterError::BadResponse(
+                    "other malformed response".into(),
+                )))
+            }
+        })
+        .await;
+        assert!(other.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

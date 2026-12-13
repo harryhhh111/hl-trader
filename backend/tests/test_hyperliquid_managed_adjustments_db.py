@@ -129,6 +129,23 @@ def test_request_id_cannot_change_slippage_after_preview(ready, monkeypatch):
         managed.preview_managed(ready.runtime_url, "nbis-crwv", ADDRESS_LOWER, pairs.load_pairs()[0],
             "2000", request_id, 1, session(), max_slippage_bps=10)
 
+def test_request_id_cannot_change_weights_after_preview(ready, monkeypatch):
+    request_id = str(uuid.uuid4())
+    monkeypatch.setattr(managed.adjustments, "preview", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], request_id, "preview"))
+    preview(ready, request_id)
+    monkeypatch.setattr(managed.adjustments, "_invoke", lambda *_args, **_kwargs: pytest.fail("must not execute"))
+    with pytest.raises(wallets.WalletError, match="其他调仓请求"):
+        managed.execute_managed(
+            ready.runtime_url, "nbis-crwv", ADDRESS_LOWER, pairs.load_pairs()[0],
+            "2000", "2000", request_id, 1, session(), target_leg_weights=["0.9", "1"],
+        )
+    with pytest.raises(wallets.WalletError, match="其他调仓请求"):
+        managed.preview_managed(
+            ready.runtime_url, "nbis-crwv", ADDRESS_LOWER, pairs.load_pairs()[0],
+            "2000", request_id, 1, session(), target_leg_weights=["0.9", "1"],
+        )
+
+
 def test_managed_request_id_cannot_change_leg_scope(ready, monkeypatch) -> None:
     request_id = str(uuid.uuid4())
     monkeypatch.setattr(

@@ -176,6 +176,8 @@ def save_rule(
     descriptor, account = adjustments_service._resolve(
         url, pair_id, account_address, config_revision, owner_account_id,
     )
+    if enabled and any(leg["kind"] == "spot" for leg in descriptor.get("legs", [])):
+        raise RiskError(422, "Spot–Perp 盈亏展示尚未完成独立风控验收，暂不能启用基于该合计的止盈止损")
     with connect(url, cursor_factory=RealDictCursor) as conn:
         with conn.cursor() as cursor:
             scope = {

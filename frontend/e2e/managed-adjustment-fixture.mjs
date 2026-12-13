@@ -14,6 +14,7 @@ export function managedReport(body, overrides = {}) {
     schema_version: 1, status: "preview", managed_status: "previewed", action_id: null,
     pair_id: "nbis-crwv", network: "mainnet", config_revision: body.config_revision,
     account_address: body.account_address, target_notional: body.target_notional,
+    target_leg_weights: body.target_leg_weights ?? ["1", "1"],
     max_slippage_bps: body.max_slippage_bps ?? 5, request_id: body.request_id, wallet_version: 1,
     legs: ["xyz:NBIS", "xyz:CRWV"].map((coin, index) => ({
       coin, position_side: index ? "short" : "long", current_size: "0", current_notional: "0",

@@ -1,5 +1,6 @@
 """v2 多 pair 目录接口：配置校验与边界，无外部进程、无交易所查询。"""
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +25,28 @@ VALID = {
          "unlock_anchors": None},
     ],
 }
+
+
+def mixed_config():
+    data = json.loads(json.dumps(VALID))
+    data['pairs'].append({
+        'id': 'btc-mstr', 'label': 'BTC / MSTR', 'enabled': True, 'network': 'mainnet',
+        'dex': '', 'coins': ['UBTC', 'xyz:MSTR'],
+        'legs': [
+            {'kind': 'spot', 'dex': '', 'coin': 'UBTC', 'quote': 'USDC',
+             'token_id': '0x8f254b963e8468305d409b33aa137c67'},
+            {'kind': 'perp', 'dex': 'xyz', 'coin': 'xyz:MSTR'},
+        ],
+        'account_address': '0x0000000000000000000000000000000000000044', 'unlock_anchors': None,
+    })
+    return data
+
+
+def mixed_snapshot(revision):
+    path = Path(__file__).parents[2] / 'tests/fixtures/hyperliquid/v2_snapshot_btc_mstr.json'
+    value = json.loads(path.read_text())
+    value['config_revision'] = revision
+    return value
 
 
 @pytest.fixture
@@ -65,6 +88,67 @@ def test_directory_returns_enabled_pairs_with_revision(client):
     assert hype['target_leg_weights'] == ['1', '1']
     assert nbis['account_address'] == ADDRESS_LOWER  # 大写输入归一化
     assert nbis['unlocks_enabled'] is False
+
+
+def test_mixed_spot_perp_pair_directory_contract(client):
+    write_config(client, mixed_config())
+    response = client[0].get('/api/v1/hyperliquid/pairs')
+    assert response.status_code == 200
+    mixed = response.json()['data']['pairs'][2]
+    assert mixed['legs'][0] == {
+        'kind': 'spot', 'dex': '', 'coin': 'UBTC', 'quote': 'USDC',
+        'token_id': '0x8f254b963e8468305d409b33aa137c67',
+    }
+    assert mixed['legs'][1] == {'kind': 'perp', 'dex': 'xyz', 'coin': 'xyz:MSTR'}
+
+
+@pytest.mark.parametrize('change', [
+    lambda data: data['pairs'][2]['legs'][0].update(token_id='0x1234'),
+    lambda data: data['pairs'][2]['legs'][1].update(dex=''),
+    lambda data: data['pairs'][2]['legs'][0].update(coin='BTC'),
+    lambda data: data['pairs'][2]['legs'].pop(),
+])
+def test_invalid_mixed_leg_identity_is_rejected(client, change):
+    data = mixed_config()
+    change(data)
+    write_config(client, data)
+    assert client[0].get('/api/v1/hyperliquid/pairs').status_code == 503
+
+
+def shared_btc_pair(account):
+    return {
+        'id': 'eth-btc', 'label': 'ETH / BTC', 'enabled': True, 'network': 'mainnet',
+        'dex': '', 'coins': ['ETH', 'BTC'], 'account_address': account, 'unlock_anchors': None,
+    }
+
+
+def test_fixed_account_shared_market_is_rejected_but_other_account_is_allowed(client):
+    import copy
+    data = copy.deepcopy(VALID)
+    data['pairs'][0]['account_address'] = ADDRESS
+    data['pairs'].append(shared_btc_pair(ADDRESS))
+    write_config(client, data)
+    assert client[0].get('/api/v1/hyperliquid/pairs').status_code == 503
+
+    data['pairs'][-1]['account_address'] = '0x0000000000000000000000000000000000000044'
+    write_config(client, data)
+    assert client[0].get('/api/v1/hyperliquid/pairs').status_code == 200
+
+
+def test_spot_balance_sharing_ignores_quote_and_requires_same_account():
+    entry = mixed_config()['pairs'][2]
+    descriptor, _ = pairs._validate_pair(entry, set())
+    other = json.loads(json.dumps(descriptor))
+    other['id'] = 'btc-other'
+    other['legs'][0]['quote'] = 'USDH'
+    assert pairs.shared_market_conflicts(
+        [descriptor, other], descriptor['id'], descriptor['account_address'],
+    ) == [{'pair_id': 'btc-other', 'coins': ['UBTC', 'xyz:MSTR']}]
+
+    other['account_address'] = '0x0000000000000000000000000000000000000045'
+    assert pairs.shared_market_conflicts(
+        [descriptor, other], descriptor['id'], descriptor['account_address'],
+    ) == []
 
 
 def test_pair_target_weights_are_exposed_in_coin_order(client):
@@ -186,7 +270,7 @@ def v2_snapshot(descriptor, revision, mutate=None):
     coins = descriptor["coins"]
     snapshot = {
         "schema_version": 2, "config_revision": revision, "queried_at": TS,
-        "pair": {k: descriptor[k] for k in ("id", "label", "network", "dex", "coins", "account_address")},
+        "pair": {k: descriptor[k] for k in ("id", "label", "network", "dex", "coins", "legs", "account_address") if k in descriptor},
         "blocks": {
             "account": v2_block("account", {"account_mode": "default", "equity": "1000.5", "equity_scope": "perp_dex"}),
             "positions": v2_block("positions", {"items": [], "position_state": "flat", "unrealized_pnl": "0",
@@ -237,6 +321,36 @@ def test_pair_dashboard_happy_path_and_cache(client, monkeypatch, runner):
     second = client[0].get('/api/v1/hyperliquid/pairs/nbis-crwv/dashboard')
     assert second.status_code == 200
     assert len(calls) == 1  # 缓存命中，不再起子进程
+
+
+def test_mixed_pair_snapshot_preserves_spot_fields_and_checks_leg_identity(client, runner):
+    write_config(client, mixed_config())
+    revision, _ = pairs.load_pairs()
+    runner(lambda _argv: mixed_snapshot(revision))
+    response = client[0].get('/api/v1/hyperliquid/pairs/btc-mstr/dashboard')
+    assert response.status_code == 200
+    data = response.json()['data']
+    spot, perp = data['blocks']['positions']['items']
+    assert spot['market_type'] == 'spot' and spot['available_size'] == '0.018'
+    assert spot['entry_px'] == '50200' and spot['unrealized_pnl'] == '-4'
+    assert data['blocks']['positions']['unrealized_pnl'] == '6'
+    assert perp['market_type'] == 'perp' and perp['margin_mode'] == 'isolated'
+    assert data['blocks']['funding']['hourly_rates'] == {'UBTC': None, 'xyz:MSTR': '0.00001'}
+
+
+def test_mixed_pair_snapshot_rejects_changed_leg_identity(client, runner):
+    write_config(client, mixed_config())
+    revision, _ = pairs.load_pairs()
+
+    def changed():
+        value = mixed_snapshot(revision)
+        value['pair']['legs'][0]['token_id'] = '0x' + '1' * 32
+        return value
+
+    runner(lambda _argv: changed())
+    response = client[0].get('/api/v1/hyperliquid/pairs/btc-mstr/dashboard')
+    assert response.status_code == 503
+    assert response.json()['detail'] == '快照身份与配置不符'
 
 
 def test_unknown_or_disabled_pair_is_404(client, runner, monkeypatch):

@@ -9,6 +9,7 @@ import { HyperliquidPage } from './hyperliquid-page';
 import { HyperliquidAdjustmentGuidePage } from './hyperliquid-adjustment-guide-page';
 import { HyperliquidPairPage } from './hyperliquid-pair-page';
 import { marginTopUpEstimate } from '../components/hyperliquid/margin-top-up';
+import { adjustmentLegReducesExposure } from '../components/hyperliquid/position-adjustment';
 import type {
   HlPairDirectory,
   HlPairSnapshot,
@@ -16,6 +17,7 @@ import type {
 } from '../lib/types/hyperliquid';
 import hypeFixture from '../../../tests/fixtures/hyperliquid/v2_snapshot_hype_btc.json';
 import nbisFixture from '../../../tests/fixtures/hyperliquid/v2_snapshot_nbis_crwv.json';
+import btcMstrFixture from '../../../tests/fixtures/hyperliquid/v2_snapshot_btc_mstr.json';
 
 Object.assign(globalThis, {
   document: { documentElement: { classList: { contains: () => false } } },
@@ -124,6 +126,52 @@ test('总览卡片只显示当前目录身份，串入的快照读数被隐藏',
   qc.clear();
 });
 
+test('基金总览合并 BTC 经济敞口并保留实际市场与 Pair 来源', () => {
+  const value = snapshot(hypeFixture);
+  const qc = seed(value);
+  qc.setQueryData(['hl-portfolio-exposure', value.config_revision], {
+    schema_version: 1,
+    config_revision: value.config_revision,
+    status: 'ok',
+    queried_at: value.queried_at,
+    totals: { net_notional: '-946.352', gross_notional: '2946.352' },
+    items: [{
+      underlying: 'BTC',
+      net_size: '-0.004',
+      net_notional: '-946.352',
+      gross_notional: '2946.352',
+      markets: [
+        {
+          account_address: '0x0000000000000000000000000000000000000042', network: 'mainnet',
+          market_type: 'perp', dex: '', coin: 'BTC', token_id: null, underlying: 'BTC',
+          pair_ids: ['hype-btc'], signed_size: '-0.024', mark_px: '81098',
+          net_notional: '-1946.352', gross_notional: '1946.352', queried_at: value.queried_at,
+        },
+        {
+          account_address: '0x0000000000000000000000000000000000000044', network: 'mainnet',
+          market_type: 'spot', dex: '', coin: 'UBTC', token_id: '0x8f254b963e8468305d409b33aa137c67',
+          underlying: 'BTC', pair_ids: ['btc-mstr'], signed_size: '0.02', mark_px: '50000',
+          net_notional: '1000', gross_notional: '1000', queried_at: value.queried_at,
+        },
+      ],
+    }],
+    accounts: [],
+    diagnostics: [],
+    market_count: 2,
+  });
+  const html = renderOverview(qc).replace(/<!-- -->/g, '');
+  assert.match(html, /基金敞口/);
+  assert.match(html, /-0\.004/);
+  assert.match(html, /-946\.352 USD/);
+  assert.match(html, /2946\.352 USD/);
+  assert.match(html, /BTC -0\.024/);
+  assert.match(html, /UBTC \+0\.02/);
+  assert.match(html, /来源 hype-btc/);
+  assert.match(html, /来源 btc-mstr/);
+  assert.match(html, /不代表交易所仓位、保证金或强平风险合并/);
+  qc.clear();
+});
+
 test('解锁块不可用或 anchors 损坏时页面保留其他块且不显示正常空态', () => {
   const value = snapshot(hypeFixture);
   if (value.blocks.unlocks == null) throw new Error('fixture 应启用解锁块');
@@ -135,6 +183,26 @@ test('解锁块不可用或 anchors 损坏时页面保留其他块且不显示�
   assert.doesNotMatch(html, /未来 7 天没有已核实的锚点/);
   assert.match(html, /-45\.81403/);
   qc.clear();
+});
+
+test('Spot–Perp 详情区分现货余额、永续仓位与不适用功能', () => {
+  const value = snapshot(btcMstrFixture);
+  const qc = seed(value);
+  const html = renderDetail(qc, value.pair.id);
+  assert.match(html, /BTC \/ MSTR/);
+  assert.match(html, /UBTC\/USDC 现货/);
+  assert.match(html, /0\.018/);
+  assert.match(html, /现货不适用资金费/);
+  assert.match(html, /独立风控验收/);
+  assert.doesNotMatch(html, /整体止盈金额/);
+  assert.match(html, /xyz:MSTR/);
+  qc.clear();
+});
+
+test('现货卖出按经济敞口识别为减仓，而不是永续 wire flag', () => {
+  assert.equal(adjustmentLegReducesExposure({ reduce_only: false, reduces_position: true }), true);
+  assert.equal(adjustmentLegReducesExposure({ reduce_only: false, reduces_position: false }), false);
+  assert.equal(adjustmentLegReducesExposure({ reduce_only: true }), true);
 });
 
 test('总览和详情方向摘要显示具体两腿多空', () => {
@@ -416,6 +484,8 @@ test('调仓使用说明子页面包含操作步骤、差额示例和异常处�
   );
   assert.match(html, /调仓使用说明/);
   assert.match(html, /先预览差额/);
+  assert.match(html, /Spot–Perp 额外核对现货资金/);
+  assert.match(html, /不自动从永续账户划转/);
   assert.match(html, /1990 USD/);
   assert.match(html, /1995 USD/);
   assert.match(html, /15000 USD/);

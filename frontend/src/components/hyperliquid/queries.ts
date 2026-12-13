@@ -4,6 +4,7 @@ import { hyperliquidPairsApi } from '../../lib/api/client.ts';
 import type {
   HlPairDirectory,
   HlPairSnapshot,
+  HlPortfolioExposure,
 } from '../../lib/types/hyperliquid';
 
 export function hlDirectoryQueryOptions(
@@ -11,6 +12,20 @@ export function hlDirectoryQueryOptions(
 ) {
   return {
     queryKey: ['hl-directory'] as const,
+    queryFn,
+    staleTime: 30_000,
+    retry: false as const,
+    refetchInterval: false as const,
+    refetchOnWindowFocus: false as const,
+  };
+}
+
+export function hlPortfolioQueryOptions(
+  revision: string,
+  queryFn: () => Promise<HlPortfolioExposure> = hyperliquidPairsApi.portfolioExposure,
+) {
+  return {
+    queryKey: ['hl-portfolio-exposure', revision] as const,
     queryFn,
     staleTime: 30_000,
     retry: false as const,
@@ -68,6 +83,7 @@ export async function refreshHyperliquid(
     ...hlPairQueryOptions(directory.config_revision, id, () => api.pairDashboard(id)),
     staleTime: 0,
   })));
+  await qc.invalidateQueries({ queryKey: ['hl-portfolio-exposure'] });
   await qc.invalidateQueries({
     queryKey: pairId == null ? ['hl-trade-history'] : ['hl-trade-history', pairId],
   });

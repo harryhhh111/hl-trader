@@ -7,7 +7,7 @@
 //! - `config_revision` 为配置原始字节的 SHA-256 小写 hex（调用前后比对，文件在
 //!   采集中途被替换必须报错重试，不能把旧快照放进新配置缓存）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -55,7 +55,42 @@ impl Network {
     }
 }
 
-/// 契约 PairDescriptor：字段与 §5.3 完全一致（anchors 不序列化进目录）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LegKind {
+    Spot,
+    Perp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairLeg {
+    pub kind: LegKind,
+    pub dex: String,
+    pub coin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
+}
+
+impl PairLeg {
+    fn perp(dex: String, coin: String) -> Self {
+        Self {
+            kind: LegKind::Perp,
+            dex,
+            coin,
+            quote: None,
+            token_id: None,
+        }
+    }
+
+    pub fn dex_name(&self) -> Option<&str> {
+        (!self.dex.is_empty()).then_some(self.dex.as_str())
+    }
+}
+
+/// 契约 PairDescriptor：纯永续 pair 沿用 dex/coins；混合 pair 额外给出逐腿身份。
 #[derive(Debug, Clone, Serialize)]
 pub struct PairDescriptor {
     pub id: String,
@@ -63,9 +98,34 @@ pub struct PairDescriptor {
     pub network: Network,
     pub dex: String,
     pub coins: [String; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legs: Option<[PairLeg; 2]>,
     pub account_address: Option<String>,
     pub target_leg_weights: [Decimal; 2],
     pub unlocks_enabled: bool,
+}
+
+impl PairDescriptor {
+    pub fn resolved_legs(&self) -> [PairLeg; 2] {
+        self.legs.clone().unwrap_or_else(|| {
+            [
+                PairLeg::perp(self.dex.clone(), self.coins[0].clone()),
+                PairLeg::perp(self.dex.clone(), self.coins[1].clone()),
+            ]
+        })
+    }
+
+    pub fn has_spot(&self) -> bool {
+        self.legs
+            .as_ref()
+            .is_some_and(|legs| legs.iter().any(|leg| leg.kind == LegKind::Spot))
+    }
+
+    pub fn perp_leg(&self, coin: &str) -> Option<PairLeg> {
+        self.resolved_legs()
+            .into_iter()
+            .find(|leg| leg.kind == LegKind::Perp && leg.coin == coin)
+    }
 }
 
 /// 人工核实的解锁锚点（输入字段固定；有效性在快照时逐条判定）。
@@ -100,6 +160,67 @@ impl DashboardConfig {
             .iter()
             .find(|p| p.enabled && p.descriptor.id == id)
     }
+
+    pub fn unresolved_shared_market_pairs(&self, pair_id: &str) -> Vec<String> {
+        let Some(selected) = self.enabled_pair(pair_id) else {
+            return Vec::new();
+        };
+        let selected_keys = selected
+            .descriptor
+            .resolved_legs()
+            .iter()
+            .map(|leg| position_market_key(&selected.descriptor, leg))
+            .collect::<HashSet<_>>();
+        self.pairs
+            .iter()
+            .filter(|other| {
+                other.enabled
+                    && other.descriptor.id != pair_id
+                    && other.descriptor.account_address.is_none()
+                    && other.descriptor.network == selected.descriptor.network
+                    && other.descriptor.resolved_legs().iter().any(|leg| {
+                        selected_keys.contains(&position_market_key(&other.descriptor, leg))
+                    })
+            })
+            .map(|other| other.descriptor.id.clone())
+            .collect()
+    }
+}
+
+fn position_market_key(descriptor: &PairDescriptor, leg: &PairLeg) -> String {
+    let kind = match leg.kind {
+        LegKind::Spot => "spot",
+        LegKind::Perp => "perp",
+    };
+    format!(
+        "{}|{}|{}|{}|{}",
+        descriptor.network.label(),
+        kind,
+        leg.dex,
+        leg.coin,
+        leg.token_id.as_deref().unwrap_or("")
+    )
+}
+
+fn reject_fixed_shared_markets(pairs: &[DashboardPair]) -> Result<(), ConfigError> {
+    let mut seen: HashMap<String, (String, String)> = HashMap::new();
+    for pair in pairs.iter().filter(|pair| pair.enabled) {
+        let descriptor = &pair.descriptor;
+        let Some(account) = descriptor.account_address.as_deref() else {
+            continue;
+        };
+        for leg in descriptor.resolved_legs() {
+            let key = format!("{account}|{}", position_market_key(descriptor, &leg));
+            if let Some((previous, coin)) = seen.get(&key) {
+                return Err(ConfigError::Invalid(format!(
+                    "同一账户的 {coin} 交易市场由 pair {previous}、{} 共用；策略分账与组合调仓尚未启用",
+                    descriptor.id
+                )));
+            }
+            seen.insert(key, (descriptor.id.clone(), leg.coin.clone()));
+        }
+    }
+    Ok(())
 }
 
 pub fn revision_of(bytes: &[u8]) -> String {
@@ -144,6 +265,7 @@ pub fn load(path: &Path) -> Result<DashboardConfig, ConfigError> {
         .into_iter()
         .map(validate_pair)
         .collect::<Result<Vec<_>, _>>()?;
+    reject_fixed_shared_markets(&pairs)?;
     Ok(DashboardConfig { revision, pairs })
 }
 
@@ -240,6 +362,8 @@ struct PairConfigRaw {
     network: Network,
     dex: String,
     coins: [String; 2],
+    #[serde(default)]
+    legs: Option<[PairLeg; 2]>,
     // 用 Value 接收以区分「缺失（错误）」与「显式 null（不适用）」：
     // Option 字段缺失会被 serde 静默补成 None。
     account_address: serde_json::Value,
@@ -250,6 +374,21 @@ struct PairConfigRaw {
 
 // ---------- 校验 ----------
 
+fn validate_perp_coin(id: &str, dex: &str, coin: &str) -> Result<(), ConfigError> {
+    if dex.is_empty() {
+        if coin.contains(':') {
+            return Err(ConfigError::Invalid(format!(
+                "pair \"{id}\" 的 dex 为空，但合约 \"{coin}\" 含 \":\" 前缀"
+            )));
+        }
+    } else if !coin.starts_with(&format!("{dex}:")) {
+        return Err(ConfigError::Invalid(format!(
+            "pair \"{id}\" 的合约 \"{coin}\" 缺少 dex 前缀 \"{dex}:\""
+        )));
+    }
+    Ok(())
+}
+
 fn validate_pair(raw: PairConfigRaw) -> Result<DashboardPair, ConfigError> {
     let PairConfigRaw {
         id,
@@ -258,6 +397,7 @@ fn validate_pair(raw: PairConfigRaw) -> Result<DashboardPair, ConfigError> {
         network,
         dex,
         coins,
+        legs,
         account_address,
         target_leg_weights,
         unlock_anchors,
@@ -278,16 +418,63 @@ fn validate_pair(raw: PairConfigRaw) -> Result<DashboardPair, ConfigError> {
                 "pair \"{id}\" 的 coins 含空合约标识"
             )));
         }
-        if dex.is_empty() {
-            if coin.contains(':') {
+    }
+    if let Some(configured_legs) = &legs {
+        if configured_legs
+            .iter()
+            .filter(|leg| leg.kind == LegKind::Spot)
+            .count()
+            != 1
+            || configured_legs
+                .iter()
+                .filter(|leg| leg.kind == LegKind::Perp)
+                .count()
+                != 1
+        {
+            return Err(ConfigError::Invalid(format!(
+                "pair \"{id}\" 的 legs 必须恰好包含一个现货腿和一个永续腿"
+            )));
+        }
+        for (index, leg) in configured_legs.iter().enumerate() {
+            if leg.coin != coins[index] {
                 return Err(ConfigError::Invalid(format!(
-                    "pair \"{id}\" 的 dex 为空，但合约 \"{coin}\" 含 \":\" 前缀"
+                    "pair \"{id}\" 的 legs[{index}].coin 必须与 coins[{index}] 一致"
                 )));
             }
-        } else if !coin.starts_with(&format!("{dex}:")) {
-            return Err(ConfigError::Invalid(format!(
-                "pair \"{id}\" 的合约 \"{coin}\" 缺少 dex 前缀 \"{dex}:\""
-            )));
+            match leg.kind {
+                LegKind::Spot => {
+                    let valid_token_id = leg.token_id.as_deref().is_some_and(|value| {
+                        value.len() == 34
+                            && value.starts_with("0x")
+                            && value[2..]
+                                .chars()
+                                .all(|character| character.is_ascii_hexdigit())
+                    });
+                    if !leg.dex.is_empty()
+                        || leg
+                            .quote
+                            .as_deref()
+                            .is_none_or(|quote| quote.trim().is_empty())
+                        || !valid_token_id
+                    {
+                        return Err(ConfigError::Invalid(format!(
+                            "pair \"{id}\" 的现货腿要求 dex 为空、quote 非空且 token_id 为 16 字节 hex"
+                        )));
+                    }
+                }
+                LegKind::Perp => {
+                    if leg.quote.is_some() || leg.token_id.is_some() {
+                        return Err(ConfigError::Invalid(format!(
+                            "pair \"{id}\" 的永续腿不能包含 quote 或 token_id"
+                        )));
+                    }
+                    validate_perp_coin(&id, &leg.dex, &leg.coin)?;
+                }
+            }
+        }
+    } else {
+        for coin in &coins {
+            validate_perp_coin(&id, &dex, coin)?;
         }
     }
     if coins[0] == coins[1] {
@@ -359,6 +546,14 @@ fn validate_pair(raw: PairConfigRaw) -> Result<DashboardPair, ConfigError> {
             )));
         }
     };
+    let legs = legs.map(|mut configured| {
+        for leg in &mut configured {
+            if leg.kind == LegKind::Spot {
+                leg.token_id = leg.token_id.take().map(|value| value.to_lowercase());
+            }
+        }
+        configured
+    });
     Ok(DashboardPair {
         descriptor: PairDescriptor {
             id,
@@ -366,6 +561,7 @@ fn validate_pair(raw: PairConfigRaw) -> Result<DashboardPair, ConfigError> {
             network,
             dex,
             coins,
+            legs,
             account_address,
             target_leg_weights,
             unlocks_enabled: unlock_anchors.is_some(),
@@ -438,6 +634,99 @@ mod tests {
             }
         ]
     }"#;
+
+    const MIXED: &str = r#"{
+        "config_version": 1,
+        "pairs": [{
+            "id": "btc-mstr", "label": "BTC / MSTR", "enabled": true, "network": "mainnet",
+            "dex": "", "coins": ["UBTC", "xyz:MSTR"],
+            "legs": [
+                {"kind":"spot","dex":"","coin":"UBTC","quote":"USDC","token_id":"0x8f254b963e8468305d409b33aa137c67"},
+                {"kind":"perp","dex":"xyz","coin":"xyz:MSTR"}
+            ],
+            "account_address": null, "unlock_anchors": null
+        }]
+    }"#;
+
+    #[test]
+    fn mixed_spot_perp_requires_exact_leg_identity() {
+        let cfg = load_str(MIXED).unwrap();
+        let descriptor = &cfg.pairs[0].descriptor;
+        assert!(descriptor.has_spot());
+        assert_eq!(descriptor.resolved_legs()[0].kind, LegKind::Spot);
+        assert_eq!(
+            descriptor.perp_leg("xyz:MSTR").unwrap().dex_name(),
+            Some("xyz")
+        );
+        assert!(descriptor.perp_leg("UBTC").is_none());
+        let uppercase = MIXED.replace(
+            "0x8f254b963e8468305d409b33aa137c67",
+            "0x8F254B963E8468305D409B33AA137C67",
+        );
+        let normalized = load_str(&uppercase).unwrap();
+        assert_eq!(
+            normalized.pairs[0].descriptor.legs.as_ref().unwrap()[0]
+                .token_id
+                .as_deref(),
+            Some("0x8f254b963e8468305d409b33aa137c67")
+        );
+        for invalid in [
+            MIXED.replace("0x8f254b963e8468305d409b33aa137c67", "0x1234"),
+            MIXED.replace("\"kind\":\"spot\"", "\"kind\":\"perp\""),
+            MIXED.replace("\"coin\":\"UBTC\",\"quote\"", "\"coin\":\"BTC\",\"quote\""),
+        ] {
+            assert!(load_str(&invalid).is_err());
+        }
+    }
+
+    const SHARED_BTC: &str = r#"{
+        "config_version": 1,
+        "pairs": [
+            {"id":"hype-btc","label":"HYPE / BTC","enabled":true,"network":"mainnet","dex":"","coins":["HYPE","BTC"],"account_address":null,"unlock_anchors":null},
+            {"id":"eth-btc","label":"ETH / BTC","enabled":true,"network":"mainnet","dex":"","coins":["ETH","BTC"],"account_address":null,"unlock_anchors":null}
+        ]
+    }"#;
+
+    #[test]
+    fn shared_market_guard_distinguishes_fixed_and_dynamic_accounts() {
+        let dynamic = load_str(SHARED_BTC).unwrap();
+        assert_eq!(
+            dynamic.unresolved_shared_market_pairs("hype-btc"),
+            vec!["eth-btc".to_string()]
+        );
+
+        let account = "\"0x627f37fb0d7bc5552c404f00622f651737d7ce92\"";
+        let fixed = SHARED_BTC.replace(
+            "\"account_address\":null",
+            &format!("\"account_address\":{account}"),
+        );
+        assert!(matches!(
+            load_str(&fixed),
+            Err(ConfigError::Invalid(message)) if message.contains("多个") || message.contains("共用")
+        ));
+
+        let distinct = SHARED_BTC
+            .replacen(
+                "\"account_address\":null",
+                &format!("\"account_address\":{account}"),
+                1,
+            )
+            .replace(
+                "\"account_address\":null",
+                "\"account_address\":\"0x0000000000000000000000000000000000000044\"",
+            );
+        assert!(load_str(&distinct).is_ok());
+    }
+
+    #[test]
+    fn spot_position_identity_uses_token_not_quote() {
+        let descriptor = load_str(MIXED).unwrap().pairs[0].descriptor.clone();
+        let leg = descriptor.resolved_legs().into_iter().next().unwrap();
+        let original = position_market_key(&descriptor, &leg);
+        let mut other_leg = leg.clone();
+        other_leg.quote = Some("USDH".into());
+        assert_eq!(original, position_market_key(&descriptor, &other_leg));
+    }
 
     #[test]
     fn valid_config_parses_and_normalizes() {

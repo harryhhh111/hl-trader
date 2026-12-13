@@ -44,15 +44,20 @@ export function OrderPreflightPanel({ descriptor, configRevision, data, error, l
       <div className="grid gap-2 sm:grid-cols-2">
         {data.legs.map((leg) => <div key={leg.coin} className="space-y-2 rounded bg-muted/40 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-medium">{leg.coin}</span>
-            <LeverageAdjustment descriptor={descriptor} configRevision={configRevision} coin={leg.coin}
-              currentLeverage={leg.leverage} currentMode={leg.margin_mode} maxLeverage={leg.market_max_leverage}
-              crossAvailable={leg.cross_available} onSettingsChanged={onSettingsChanged} disabled={busy || !!error} />
+            <span className="font-medium">{leg.coin}{leg.market_type === 'spot' && <span className="ml-2 text-xs text-muted-foreground">现货</span>}</span>
+            {leg.market_type !== 'spot' && <LeverageAdjustment descriptor={descriptor} configRevision={configRevision} coin={leg.coin}
+              currentLeverage={leg.leverage} currentMode={leg.margin_mode as 'cross' | 'isolated'} maxLeverage={leg.market_max_leverage}
+              crossAvailable={leg.cross_available} onSettingsChanged={onSettingsChanged} disabled={busy || !!error} />}
           </div>
-          <p>保证金模式 <span className="font-mono">{leg.margin_mode === 'cross' ? 'Cross（全仓）' : 'Isolated（逐仓）'}</span></p>
-          <p>当前设置 <span className={leg.leverage > 3 ? 'font-mono text-rose-600' : 'font-mono'}>{leg.leverage}x</span>
-            <span className="ml-3 text-xs text-muted-foreground">应用 ≤3x · 市场 ≤{leg.market_max_leverage}x</span>
-          </p>
+          {leg.market_type === 'spot' ? <>
+            <p>资产类型 <span className="font-mono">Spot（现货）</span></p>
+            <p>可用计价资产 <span className="font-mono">{leg.available_quote ?? '—'}</span></p>
+          </> : <>
+            <p>保证金模式 <span className="font-mono">{leg.margin_mode === 'cross' ? 'Cross（全仓）' : 'Isolated（逐仓）'}</span></p>
+            <p>当前设置 <span className={leg.leverage > 3 ? 'font-mono text-rose-600' : 'font-mono'}>{leg.leverage}x</span>
+              <span className="ml-3 text-xs text-muted-foreground">应用 ≤3x · 市场 ≤{leg.market_max_leverage}x</span>
+            </p>
+          </>}
           {leg.diagnostics.map((message, index) => <p key={index} className="text-xs text-amber-600">{message}</p>)}
         </div>)}
       </div>

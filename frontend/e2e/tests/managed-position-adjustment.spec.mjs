@@ -46,9 +46,36 @@ test("默认托管、金额确认及原请求轮询，不提供浏览器钱包�
   expect(executionBody.wallet_version).toBe(1);
   expect(executionBody.confirmation).toBe("2000");
   expect(executionBody.max_slippage_bps).toBe(5);
+  expect(previewBody.target_leg_weights).toEqual(["1", "1"]);
+  expect(executionBody.target_leg_weights).toEqual(previewBody.target_leg_weights);
   expect(executionBody).not.toHaveProperty("signatures");
   expect(executionBody).not.toHaveProperty("private_key");
   expect(executions).toBe(1); expect(lookups).toBeGreaterThan(0); expect(browserCalls).toBe(0);
+});
+
+test("目标比例可选择且修改后必须重新预览", async ({ page }) => {
+  await mockManagedWallet(page);
+  const requests = [];
+  await page.route("**/api/v1/hyperliquid/pairs/nbis-crwv/adjustments/managed-preview", route => {
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    return reply(route, managedReport(body));
+  });
+  const dialog = await open(page);
+  const ratio = dialog.getByLabel("目标名义比例", { exact: true });
+  await expect(ratio).toHaveValue("1:1");
+  await expect(dialog.getByText("xyz:NBIS × 1，xyz:CRWV × 1", { exact: false })).toBeVisible();
+  await ratio.selectOption("0.9:1");
+  await expect(dialog.getByText("xyz:NBIS × 0.9，xyz:CRWV × 1", { exact: false })).toBeVisible();
+  await dialog.getByRole("button", { name: "预览调仓差额" }).click();
+  await expect(dialog.getByText("调仓预览（未下单）", { exact: true })).toBeVisible();
+  expect(requests.at(-1).target_leg_weights).toEqual(["0.9", "1"]);
+  await ratio.selectOption("1:1");
+  await expect(dialog.getByText("调仓预览（未下单）", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByLabel("确认基准目标金额", { exact: true })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "预览调仓差额" }).click();
+  await expect(dialog.getByText("调仓预览（未下单）", { exact: true })).toBeVisible();
+  expect(requests.at(-1).target_leg_weights).toEqual(["1", "1"]);
 });
 
 test("未配置托管钱包时提示配置并禁止预览", async ({ page }) => {

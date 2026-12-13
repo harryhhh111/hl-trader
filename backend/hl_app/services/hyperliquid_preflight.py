@@ -8,6 +8,7 @@ import threading
 from datetime import datetime, timezone
 
 from . import hyperliquid_adjustments as adjustments
+from . import hyperliquid_pairs as pairs
 from .process import HyperliquidUnavailable, communicate_bounded
 
 _processes = threading.BoundedSemaphore(2)
@@ -33,10 +34,15 @@ def _validate(payload, descriptor: dict, account: str, revision: str) -> dict:
             raise ValueError("stale")
     except (KeyError, AttributeError, TypeError, ValueError) as exc:
         raise adjustments.AdjustmentError(503, "下单前检查时间无效或已过期") from exc
-    for coin, leg in zip(descriptor["coins"], payload["legs"]):
+    for index, (coin, leg) in enumerate(zip(descriptor["coins"], payload["legs"])):
+        market_type = leg.get("market_type", "perp") if isinstance(leg, dict) else None
+        expected_type = descriptor.get("legs", [{"kind": "perp"}, {"kind": "perp"}])[index]["kind"]
+        if market_type != expected_type:
+            raise adjustments.AdjustmentError(503, "下单前检查的现货/永续身份不一致")
         if (
             not isinstance(leg, dict) or leg.get("coin") != coin
-            or leg.get("margin_mode") not in ("cross", "isolated")
+            or market_type not in ("spot", "perp")
+            or leg.get("margin_mode") not in (("cross", "isolated") if market_type == "perp" else ("spot",))
             or type(leg.get("leverage")) is not int or leg["leverage"] < 1
             or type(leg.get("market_max_leverage")) is not int or leg["market_max_leverage"] < 1
             or type(leg.get("cross_available")) is not bool
@@ -45,6 +51,14 @@ def _validate(payload, descriptor: dict, account: str, revision: str) -> dict:
             or any(not isinstance(message, str) for message in leg["diagnostics"])
         ):
             raise adjustments.AdjustmentError(503, "保证金或杠杆检查数据非法")
+        if market_type == "spot":
+            if (leg["leverage"] != 1 or leg["market_max_leverage"] != 1
+                    or leg["cross_available"] or leg["ready_for_increase"] is not True
+                    or not pairs._non_negative_decimal(leg.get("available_quote"))):
+                raise adjustments.AdjustmentError(503, "现货下单前检查数据非法")
+            continue
+        if leg.get("available_quote") is not None:
+            raise adjustments.AdjustmentError(503, "永续检查不能包含现货余额")
         expected = (
             leg["leverage"] <= min(MAX_LEVERAGE, leg["market_max_leverage"])
             and leg["margin_mode"] == ("cross" if leg["cross_available"] else "isolated")

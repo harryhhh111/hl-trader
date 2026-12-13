@@ -63,6 +63,9 @@ def _leg(value: dict, coins: list[str]) -> dict:
         raise ValueError("invalid action")
     if value.get("status") not in LEG_STATUSES or type(value.get("reduce_only")) is not bool:
         raise ValueError("invalid leg status")
+    reduces_position = value.get("reduces_position", value["reduce_only"])
+    if type(reduces_position) is not bool:
+        raise ValueError("invalid reduction flag")
     oid = value.get("oid")
     if oid is not None and (type(oid) is not int or oid < 0):
         raise ValueError("invalid order id")
@@ -75,6 +78,7 @@ def _leg(value: dict, coins: list[str]) -> dict:
         "position_side": value["position_side"],
         "action": value["action"],
         "reduce_only": value["reduce_only"],
+        "reduces_position": reduces_position,
         "order_qty": _decimal(value.get("order_qty")),
         "protect_px": _decimal(value.get("protect_px")),
         "status": value["status"],

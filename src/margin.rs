@@ -193,13 +193,18 @@ fn validate_request(
             "必须使用与原交易账户不同的 API Wallet 地址".into(),
         ));
     }
-    if !request
-        .pair
-        .descriptor
-        .coins
-        .iter()
-        .any(|coin| coin == request.coin)
-    {
+    if request.pair.descriptor.perp_leg(request.coin).is_none() {
+        if request
+            .pair
+            .descriptor
+            .coins
+            .iter()
+            .any(|coin| coin == request.coin)
+        {
+            return Err(AdjustError::Refused(
+                "现货腿不支持追加永续逐仓保证金".into(),
+            ));
+        }
         return Err(AdjustError::Refused("合约不属于当前 pair".into()));
     }
     ensure_config(request)
@@ -209,9 +214,12 @@ async fn market_for(
     adapter: &Adapter,
     request: &MarginRequest<'_>,
 ) -> Result<hypersdk::hypercore::PerpMarket, AdjustError> {
-    let dex =
-        (!request.pair.descriptor.dex.is_empty()).then_some(request.pair.descriptor.dex.as_str());
-    let markets = adapter.perp_markets_for(dex).await?;
+    let leg = request
+        .pair
+        .descriptor
+        .perp_leg(request.coin)
+        .ok_or_else(|| AdjustError::Refused("目标不是当前 pair 的永续腿".into()))?;
+    let markets = adapter.perp_markets_for(leg.dex_name()).await?;
     let market = find_market(&markets, request.coin)?.clone();
     if market.delisted {
         return Err(AdjustError::Refused(
@@ -225,10 +233,13 @@ async fn isolated_position(
     adapter: &Adapter,
     request: &MarginRequest<'_>,
 ) -> Result<PositionData, AdjustError> {
-    let dex =
-        (!request.pair.descriptor.dex.is_empty()).then_some(request.pair.descriptor.dex.as_str());
+    let leg = request
+        .pair
+        .descriptor
+        .perp_leg(request.coin)
+        .ok_or_else(|| AdjustError::Refused("目标不是当前 pair 的永续腿".into()))?;
     let position = adapter
-        .position_for(request.account, request.coin, dex)
+        .position_for(request.account, request.coin, leg.dex_name())
         .await?
         .ok_or_else(|| AdjustError::Refused("目标仓位不存在，无需追加逐仓保证金".into()))?;
     if position.szi == Decimal::ZERO {
@@ -713,6 +724,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&fixture.path).unwrap()).unwrap();
         let mut other = config["pairs"][0].clone();
         other["id"] = "nbis-other".into();
+        other["account_address"] = serde_json::Value::Null;
         config["pairs"].as_array_mut().unwrap().push(other);
         fs::write(&fixture.path, config.to_string()).unwrap();
         fixture.config = config::load(&fixture.path).unwrap();

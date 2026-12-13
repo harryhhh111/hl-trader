@@ -11,11 +11,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hypersdk::Address;
 use hypersdk::hypercore::types::*;
 use hypersdk::hypercore::{
-    ActionError, Chain, Cloid, HttpClient, OidOrCloid, PerpMarket, PrivateKeySigner,
+    ActionError, Chain, Cloid, HttpClient, OidOrCloid, PerpMarket, PrivateKeySigner, SpotMarket,
 };
 use rust_decimal::Decimal;
 
-use crate::dashboard::config::Network;
+use crate::dashboard::config::{LegKind, Network, PairDescriptor, PairLeg};
 
 /// 官方测试网端点（MVP_PLAN §4：唯一允许的网络）。
 pub const TESTNET_API_URL: &str = "https://api.hyperliquid-testnet.xyz";
@@ -181,7 +181,74 @@ pub struct AccountView {
     pub available_margin: Decimal,
     pub positions: Vec<PositionView>,
     pub open_orders: Vec<OpenOrderView>,
+    pub spot_balances: Vec<UserBalance>,
     pub query_time_utc: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum TradeMarket {
+    Perp(PerpMarket),
+    Spot(SpotMarket),
+}
+
+impl TradeMarket {
+    pub fn coin(&self) -> &str {
+        match self {
+            Self::Perp(market) => &market.name,
+            Self::Spot(market) => &market.base().name,
+        }
+    }
+
+    pub fn api_coin(&self) -> &str {
+        match self {
+            Self::Perp(market) => &market.name,
+            Self::Spot(market) => &market.name,
+        }
+    }
+
+    pub fn asset(&self) -> usize {
+        match self {
+            Self::Perp(market) => market.index,
+            Self::Spot(market) => market.index,
+        }
+    }
+
+    pub fn sz_decimals(&self) -> i64 {
+        match self {
+            Self::Perp(market) => market.sz_decimals,
+            Self::Spot(market) => market.base().sz_decimals,
+        }
+    }
+
+    pub fn delisted(&self) -> bool {
+        match self {
+            Self::Perp(market) => market.delisted,
+            Self::Spot(_) => false,
+        }
+    }
+
+    pub fn kind(&self) -> LegKind {
+        match self {
+            Self::Perp(_) => LegKind::Perp,
+            Self::Spot(_) => LegKind::Spot,
+        }
+    }
+
+    pub fn matches_order_coin(&self, coin: &str) -> bool {
+        match self {
+            Self::Perp(market) => market.name == coin,
+            Self::Spot(market) => {
+                market.name == coin || market.symbol() == coin || market.base().name == coin
+            }
+        }
+    }
+
+    pub fn round_by_side(&self, side: Side, price: Decimal) -> Option<Decimal> {
+        match self {
+            Self::Perp(market) => market.round_by_side(side, price, true),
+            Self::Spot(market) => market.round_by_side(side, price, true),
+        }
+    }
 }
 
 pub struct OrderStatusView {
@@ -352,6 +419,125 @@ impl Adapter {
             .map_err(classify_info_error)
     }
 
+    async fn spot_market(&self, leg: &PairLeg) -> Result<TradeMarket, AdapterError> {
+        let markets = self.client.spot().await.map_err(classify_info_error)?;
+        let market = markets
+            .into_iter()
+            .find(|market| {
+                market.base().name == leg.coin
+                    && market.quote().name == leg.quote.as_deref().unwrap_or("")
+            })
+            .ok_or_else(|| AdapterError::UnknownCoin(leg.coin.clone()))?;
+        let actual_token_id = format!("{}", market.base().token_id).to_lowercase();
+        let expected_token_id = leg.token_id.as_deref().unwrap_or("").to_lowercase();
+        if actual_token_id != expected_token_id {
+            return Err(AdapterError::BadResponse(format!(
+                "{} 的现货 token_id 与配置不一致",
+                leg.coin
+            )));
+        }
+        Ok(TradeMarket::Spot(market))
+    }
+
+    pub async fn trade_markets(
+        &self,
+        descriptor: &PairDescriptor,
+    ) -> Result<[TradeMarket; 2], AdapterError> {
+        let configured = descriptor.resolved_legs();
+        if !descriptor.has_spot() {
+            let markets = self.perp_markets_for(configured[0].dex_name()).await?;
+            return Ok([
+                TradeMarket::Perp(find_market(&markets, &configured[0].coin)?.clone()),
+                TradeMarket::Perp(find_market(&markets, &configured[1].coin)?.clone()),
+            ]);
+        }
+        let spot_index = if configured[0].kind == LegKind::Spot {
+            0
+        } else {
+            1
+        };
+        let perp_index = 1 - spot_index;
+        let spot = self.spot_market(&configured[spot_index]);
+        let perp = self.perp_markets_for(configured[perp_index].dex_name());
+        let (spot, perp_markets) = tokio::try_join!(spot, perp)?;
+        let perp =
+            TradeMarket::Perp(find_market(&perp_markets, &configured[perp_index].coin)?.clone());
+        let mut markets = [spot, perp];
+        if spot_index == 1 {
+            markets.swap(0, 1);
+        }
+        Ok(markets)
+    }
+
+    pub async fn spot_balances(&self, user: Address) -> Result<Vec<UserBalance>, AdapterError> {
+        self.client
+            .user_balances(user)
+            .await
+            .map_err(classify_info_error)
+    }
+
+    pub async fn pair_account(
+        &self,
+        user: Address,
+        descriptor: &PairDescriptor,
+    ) -> Result<AccountView, AdapterError> {
+        let configured = descriptor.resolved_legs();
+        if !descriptor.has_spot() {
+            return self.account_for(user, configured[0].dex_name()).await;
+        }
+        let spot_index = if configured[0].kind == LegKind::Spot {
+            0
+        } else {
+            1
+        };
+        let perp_index = 1 - spot_index;
+        let balances = async {
+            self.client
+                .user_balances(user)
+                .await
+                .map_err(classify_info_error)
+        };
+        let orders = async {
+            self.client
+                .open_orders(user, None)
+                .await
+                .map_err(classify_info_error)
+        };
+        let perp = self.account_for(user, configured[perp_index].dex_name());
+        let (spot_balances, spot_orders, perp) = tokio::try_join!(balances, orders, perp)?;
+        let mut positions: Vec<PositionView> = spot_balances
+            .iter()
+            .filter(|balance| balance.coin == configured[spot_index].coin)
+            .map(|balance| PositionView {
+                coin: balance.coin.clone(),
+                side: "long",
+                size: balance.total,
+                entry_px: None,
+                unrealized_pnl: Decimal::ZERO,
+            })
+            .collect();
+        positions.extend(perp.positions);
+        let mut open_orders: Vec<OpenOrderView> = spot_orders
+            .into_iter()
+            .map(|order| OpenOrderView {
+                coin: order.coin,
+                side: side_str(order.side),
+                limit_px: order.limit_px,
+                sz: order.sz,
+                oid: order.oid,
+            })
+            .collect();
+        open_orders.extend(perp.open_orders);
+        Ok(AccountView {
+            account_value: perp.account_value,
+            available_margin: perp.available_margin,
+            positions,
+            open_orders,
+            spot_balances,
+            query_time_utc: now_utc_rfc3339(),
+        })
+    }
+
     pub async fn market(&self, coin: &str) -> Result<MarketView, AdapterError> {
         let perps = self.perp_markets().await?;
         let m = find_market(&perps, coin)?;
@@ -416,6 +602,7 @@ impl Adapter {
                     oid: o.oid,
                 })
                 .collect(),
+            spot_balances: Vec::new(),
             query_time_utc: now_utc_rfc3339(),
         })
     }

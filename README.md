@@ -7,7 +7,7 @@ Hyperliquid Rust CLI 与独立 Web 应用：支持主网/测试网多 pair 看�
 ## 文档
 
 - 当前功能、未完成项与验收记录适用范围：[PROJECT_STATUS.md](docs/PROJECT_STATUS.md)。
-- 公司研究页面、研究库同步 skill 与发布命令：[RESEARCH_RELEASE_WORKFLOW.md](docs/deployment/RESEARCH_RELEASE_WORKFLOW.md)。
+- 公司研究与结构化专题页面、研究库同步 skill 与发布命令：[RESEARCH_RELEASE_WORKFLOW.md](docs/deployment/RESEARCH_RELEASE_WORKFLOW.md)。
 - 独立 Web 应用原迁移执行方案（A–H 已交付，保留历史范围）：[INDEPENDENT_APP_MIGRATION_EXECUTION_PLAN.md](docs/INDEPENDENT_APP_MIGRATION_EXECUTION_PLAN.md)。
 - v2 看板历史验收基线与当前复验待办：[HYPERLIQUID_V2_ACCEPTANCE.md](docs/HYPERLIQUID_V2_ACCEPTANCE.md)。
 - 第三方依赖与许可：[THIRD_PARTY.md](THIRD_PARTY.md)。
@@ -19,6 +19,7 @@ Hyperliquid Rust CLI 与独立 Web 应用：支持主网/测试网多 pair 看�
 - Pair 止盈止损监控、人工平仓与后续自动化边界：[HYPERLIQUID_PAIR_RISK_AUTOMATION.md](docs/HYPERLIQUID_PAIR_RISK_AUTOMATION.md)。
 - 阈值再平衡第一版后续规划：[HYPERLIQUID_THRESHOLD_REBALANCING.md](docs/HYPERLIQUID_THRESHOLD_REBALANCING.md)。
 - 多 Pair 的 cross / isolated 与跨 DEX 保证金边界：[HYPERLIQUID_MARGIN_MODES.md](docs/HYPERLIQUID_MARGIN_MODES.md)。
+- 组合仓位、策略分账与共享市场保护：[HYPERLIQUID_PORTFOLIO_POSITION_ACCOUNTING.md](docs/HYPERLIQUID_PORTFOLIO_POSITION_ACCOUNTING.md)。
 
 ## 独立 Web 应用
 
@@ -235,13 +236,15 @@ JSON pair 配置字段（CLI 与独立 Web 使用同一份受控文件，Web 由
 
 初始化使用 `python -m hl_app.news_sync bootstrap`，再以 `status` 核对，最后单独执行 `activate`；普通 worker 只从已保存 cursor 继续。`HL_APP_NEWS_SYNC_ENABLED` 默认 false，上游 token 只注入 worker。migration `013_stock_data_news_sync.sql` 提供同步状态、事件收据、来源映射和上游 gap 投影。当前实现尚未真实联调或启用，详见 [同步合同](docs/STOCK_DATA_NEWS_SYNC_CONTRACT.md)。
 
-### 公司研究 HTML 报告
+### 研究 HTML 报告与结构化专题
 
-网站主导航的「公司研究」是登录后的内部阅读入口，只展示研究库唯一索引 `研究流程/index/html-index.json` 已登记的公司 HTML 报告（新路径不存在时兼容旧 `研究流程/索引/html-index.json`）。纳入条件同时满足：`entity_id` 属于 `company:`、`report_type` 为 `company_research`/`topic`/`update`、`status` 为 `draft` 或 `ready`，且登记入口是真实可读取的 HTML 普通文件。`demo`、`archived`、非公司主题、只有 Markdown 的公司都不出现；只有专题或局部更新的公司同样出现，不要求先有主报告。
+网站主导航的「公司研究」和「AI 泡沫」是登录后的两个顶级导航入口。AI 泡沫只保留总览 `/ai-bubble` 和模块完整风险看板 `/ai-bubble/modules/:moduleId` 两层页面：总览直接呈现核心判断、风险链、关键观察、模块摘要与研究口径，不提供专题预览或第二个阅读入口；软银公司报告继续归属 `/research/reports/...`。AI 泡沫历史路径和专题阅读分支不再兼容，当前状态与契约见[研究方案第 0 节](docs/COMPANY_RESEARCH_HTML_PLAN.md#0-ai-泡沫两层信息架构2026-11-27-修订)。内容只来自研究库唯一索引 `研究流程/index/html-index.json` 已登记的 HTML 报告（新路径不存在时兼容旧 `研究流程/索引/html-index.json`）。公司纳入条件同时满足：`entity_id` 属于 `company:`、`report_type` 为 `company_research`/`topic`/`update`、`status` 为 `draft` 或 `ready`，且登记入口是真实可读取的 HTML 普通文件。`demo`、`archived`、未登记结构化看板的非公司主题、只有 Markdown 的公司都不出现；只有专题或局部更新的公司同样出现，不要求先有主报告。
 
 研究库更新后，用 `$sync-company-research 更新线上研究页面` 或经授权运行 `make research-sync`，自动快进拉取当前上游、校验并切换展示快照，无需重启服务。只读查看用 `make research-sync-plan`；skill 源码和安装位置见[同步流程](docs/deployment/RESEARCH_RELEASE_WORKFLOW.md#同步研究库与线上内容)。
 
 公司按 `entity_id` 合并，列表每家公司仅一行、一个阅读入口，优先进入主报告；没有主报告时进入已排序的专题或更新。同公司的其他报告在阅读页内切换，列表不展开报告标题、数量或别名。搜索专题标题只筛选公司，不改变该公司的主入口。`status` 与 `content_status` 分开展示：草稿可阅读，`partial` 显示「有研究缺口」，`unreviewed` 显示「尚未核验」。公司名称、别名和证券来自同一源快照中的 `research.yaml`（可选身份信息）；缺失时保留报告，展示名称回退为已登记报告标题，不根据目录名伪造证券代码。
+
+结构化专题要求 `entity_id` 属于 `topic:`、`report_type=topic`，且显式登记唯一 `dashboard.json`。消费端校验看板 Schema 2、主题级 `overview`、发行人摘要及报告关联、日期、十进制金额和来源引用；总览判断、观察、风险链、来源与局限由 `overview` 提供，模块指标、信用观察、资金情景和待确认事项由发行人数据提供，不在前端硬编码研究结论。首个专题为 AI 泡沫，总览与软银完整风险看板分别使用 `/ai-bubble`、`/ai-bubble/modules/softbank-group`；软银模块只是泡沫专题的分析入口，软银完整报告继续归属 `/research/reports/softbank-group-*` 并复用隔离 HTML 阅读器，不维护第二份正文，也不执行研究库看板生成脚本。
 
 读取方式是「源索引 → 本地生成不可变展示快照 → Web 只读提供」。浏览器请求不遍历研究库、不执行研究脚本、不访问数据商、不执行 Git pull。快照在容器外生成：
 
@@ -295,13 +298,29 @@ Pair 详情和调仓弹窗的“下单前检查”显示两腿当前保证金模
 
 逐仓仓位保证金低于名义价值 80% 时，仓位表提供“补足至 80%”人工确认入口。数据缺失时不提供入口；托管失败会展示原因。追加金额由 Rust 按最新仓位计算，支持托管和浏览器 API Wallet 签名；签名前后及执行后均核对交易所状态。同一账户合约存在执行中或未知回执时，换 pair、签名方式或 action ID 都不能再次追加，须先人工核对原动作。系统不会自动追加保证金。
 
+### Spot–Perp 混合 Pair
+
+混合 Pair 在原有 `coins` 顺序上增加逐腿 `legs` 身份：每条腿明确为 `spot` 或 `perp`，永续腿记录所属 DEX，现货腿记录 base/quote 和 16 字节 `token_id`。`btc-mstr` 使用 `UBTC/USDC` 现货多头与 `xyz:MSTR` 永续空头；官方界面可把它显示为 BTC/USDC，但执行器按现货 token ID 和市场 ID 识别，不与 HYPE/BTC 的原生 BTC 永续仓位混用。
+
+混合快照分别读取 `spotClearinghouseState`、现货市场与 `xyz` 永续状态，展示现货总量、冻结后的可用数量、市值、成本、未实现盈亏、永续保证金和资金费；现货上下文按 `coin` 匹配，不能按数组下标猜测。UBTC 不适用永续资金费、杠杆或强平价。平均成本按官方 `entryNtl / total` 计算，未实现盈亏按 `total × mark_px − entryNtl` 计算；`entryNtl` 或标记价不可用时合计保持 null。该口径不包含历史已实现盈亏、资金费或其他手续费，Pair 止盈止损仍需独立风控验收；阈值再平衡仍按可核对的现货与永续名义工作。
+
+调仓沿用同一预览、托管确认、IOC 保护价、深度、cloid 与回执链路。现货买入在签名和发送前按保护价核对可用 quote 余额，不会自动从永续账户划转资金；现货卖出核对可用 base 数量，降低敞口但不发送永续 `reduce_only` 标志。永续减仓继续使用 reduce-only，所有降低敞口的腿先于增仓腿。杠杆和逐仓保证金操作只接受永续腿。现货买入成交后按官方 `userFillsByTime` 汇总同一 oid 的成交，若 `feeToken` 为基础资产则按实际手续费扣减后核对余额，避免把全部成交误报为未知；只读盘口遇到一次瞬时 `invalid type: null` 时等待 200ms 重试一次，订单写请求不在该重试范围内。
+
+该能力已于 2026-12-07 部署 Web、gateway、worker 和四 Pair 配置，`vinci` 已绑定到当前登录账号的 `btc-mstr` 并配置托管 API Wallet，MSTR 已调整为 isolated 3x。首次真实两腿订单均已成交，随后按官方成交与手续费证据将误报未知记录核对为成功并解除阻塞；本次修复发布未发送新订单。初次部署证据见 `.runtime/deployments/spot-perp-20261207T104001Z-a8e9808e.deployed.json`，盘口与成交对账修复及恢复证据见 `.runtime/deployments/spot-execution-reconcile-20261207T110841Z-413bc166.deployed.json`，官方 `entryNtl` 成本展示证据见 `.runtime/deployments/spot-entry-notional-20261207T152053Z-2a0ed5c4.deployed.json`。
+
+### 基金敞口与共享市场保护
+
+共享市场第一阶段保护已于 2026-12-09 部署：同一实际账户的多个 Pair 在策略分账尚未启用前不能复用同一交易仓位，固定配置、动态激活账户和直接 CLI 均有检查；不同账户仍可复用合约，当前四 Pair 不触发冲突。
+
+只读基金敞口总览已于 2026-12-13 部署 Web、worker 和 gateway。`GET /api/v1/hyperliquid/portfolio/exposure` 按当前用户激活账户汇总各标的净数量、净名义和总名义，原生 BTC 永续与指定 UBTC token 按 BTC 等值合并，同时保留实际市场、账户和 Pair 来源。同一实际仓位跨 Pair 去重，不同账户不去重；仓位或价格缺失时对应名义及基金总计为 `null`，不按零处理。该汇总不修改交易执行，也不代表交易所保证金或强平风险合并。线上聚合为 ok、8 个实际市场、诊断为空，四 Pair 核心数据块均为 ok，未创建执行请求或订单。完整口径见[组合仓位合同](docs/HYPERLIQUID_PORTFOLIO_POSITION_ACCOUNTING.md)，部署证据见 `.runtime/deployments/portfolio-exposure-20261213T034554Z.deployed.json`。
+
 ### 两腿目标仓位调整
 
 产品操作说明位于 Web 子页面 `/hyperliquid/adjustment-guide`，也可从 pair 详情页的“查看使用说明”进入。弹窗打开时每 5 秒展示两腿最新 BBO；盘口变化会要求重新预览。每腿发送前还会重新读取 BBO：托管和 CLI 按最新盘口重算保护价，浏览器模式若保护价变化则停止发送并要求重新预览签名，不会改写已签名订单。成交后按预览中间价显示每腿滑点百分比和金额，交易历史保留相同口径；被拒绝后未发送的腿明确显示“未发送”。
 
-pair 详情页可输入基准目标名义（例如 `2000` USD），执行器按配置顺序乘以 `target_leg_weights` 得到每腿绝对目标。该字段可省略，默认 `["1", "1"]`；权重必须大于 0、不超过 1，且至少一腿为 1。`mu-sndk` 已设置为 `["0.8", "1"]`，因此基准 2000 USD 对应 MU 1600 USD、SNDK 2000 USD，即 SNDK:MU 为 1:0.8。
+pair 详情页可输入基准目标名义（例如 `2000` USD），普通两腿调仓可按配置顺序选择 `1:1`、`0.9:1` 或 `0.8:1`，默认沿用 Pair 的 `target_leg_weights`。执行器按该顺序把基准目标乘以本次权重，得到每腿绝对目标；权重必须大于 0、不超过 1，且至少一腿为 1。修改比例会作废旧预览，权重同时进入托管请求幂等校验和执行结果身份校验，但不改写 Pair 配置。`mu-sndk` 默认配置为 `["0.8", "1"]`，因此基准 2000 USD 默认对应 MU 1600 USD、SNDK 2000 USD；改选 `0.9:1` 后对应 MU 1800 USD、SNDK 2000 USD。阈值再平衡及其指定腿人工预览仍使用 Pair 固定权重。
 系统先按当前账户的实际仓位和最新盘口计算差额，再显示两腿交易方向、数量与 IOC 保护价。默认方向为配置第一腿多、第二腿空；已有反向持仓或目标腿挂单时拒绝。
-减仓使用 reduce-only，并先于增仓执行；目标为 `0` 时可平掉两腿。数量按市场精度向下取整，因此最终名义
+减仓先于增仓；永续减仓单使用 reduce-only，现货卖出按可用余额约束且不会错误携带永续 reduce-only 标志。数量按市场精度向下取整，因此最终名义
 不保证与输入完全相等，差额低于交易所最小下单名义时不会发送订单。以目标 2000 USD 为例，
 当前 1990 USD 的 10 USD 差额会尝试生成增仓单（仍须通过精度和保护价校验）；当前 1995 USD
 的 5 USD 差额低于最低下单名义时，预览会提示并跳过该腿，另一腿符合条件的订单仍可继续执行。

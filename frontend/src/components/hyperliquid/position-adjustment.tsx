@@ -12,10 +12,12 @@ import { refreshHyperliquid } from './queries';
 import { OrderPreflightPanel, preflightQueryOptions } from './order-preflight';
 
 const errorText = (error: unknown) => error instanceof ApiError ? error.detail || error.message : error instanceof Error ? error.message : '请求失败';
-const actionLabel = (action: string, reduceOnly: boolean) => {
+const targetWeightPresets: [string, string][] = [['1', '1'], ['0.9', '1'], ['0.8', '1']];
+const actionLabel = (action: string, reducesPosition: boolean) => {
   if (action === 'none') return '无需交易';
-  return `${action === 'buy' ? '买入' : '卖出'}${reduceOnly ? '（只减仓）' : '（增仓）'}`;
+  return `${action === 'buy' ? '买入' : '卖出'}${reducesPosition ? '（只减仓）' : '（增仓）'}`;
 };
+export const adjustmentLegReducesExposure = (leg: { reduce_only: boolean; reduces_position?: boolean }) => leg.reduces_position ?? leg.reduce_only;
 
 export function PositionAdjustment({ descriptor, configRevision, initialTarget = '2000', buttonLabel = '调整仓位', legIndices }: {
   descriptor: HlPairDescriptor;
@@ -27,6 +29,7 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [target, setTarget] = useState(initialTarget);
+  const [targetWeights, setTargetWeights] = useState<[string, string]>(descriptor.target_leg_weights);
   const [slippageBps, setSlippageBps] = useState(5);
   const [confirmation, setConfirmation] = useState('');
   const [report, setReport] = useState<HlAdjustmentReport | null>(null);
@@ -42,6 +45,7 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
   });
   const body = {
     target_notional: target.trim(),
+    target_leg_weights: targetWeights,
     max_slippage_bps: slippageBps,
     account_address: account ?? '',
     config_revision: configRevision,
@@ -107,6 +111,7 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
   useEffect(() => {
     setOpen(false);
     setTarget(initialTarget);
+    setTargetWeights(descriptor.target_leg_weights);
     setReport(null);
     setConfirmation('');
     setActionError('');
@@ -183,7 +188,7 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
     ...preflightQueryOptions(descriptor, configRevision),
     enabled: open && account != null && !busy,
   });
-  const needsIncrease = report == null || report.legs.some((leg) => !leg.reduce_only && Number(leg.order_qty) > 0);
+  const needsIncrease = report == null || report.legs.some((leg) => !adjustmentLegReducesExposure(leg) && Number(leg.order_qty) > 0);
   const policyBlocked = needsIncrease && (preflight.isPending || preflight.isError || !preflight.data?.ready_for_increase);
   const requirePreflight = async () => {
     if (!needsIncrease) return;
@@ -200,6 +205,11 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
     preview.reset();
   };
 
+  const weightOptions = targetWeightPresets.some(weights => weights.every((weight, index) => weight === targetWeights[index]))
+    ? targetWeightPresets
+    : [...targetWeightPresets, targetWeights];
+  const spotLeg = descriptor.legs?.find(leg => leg.kind === 'spot');
+
   return (
     <>
       <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}>
@@ -215,8 +225,9 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
       >
         <div className="space-y-4">
           <p className="text-sm text-muted-foreground">
-            基准目标名义（USD）按 Pair 权重分配：{descriptor.coins[0]} × {descriptor.target_leg_weights[0]}，{descriptor.coins[1]} × {descriptor.target_leg_weights[1]}。默认方向 {descriptor.coins[0]} 多 / {descriptor.coins[1]} 空。使用账户配置中的托管 API Wallet，先预览差额，再输入基准目标金额确认执行。
+            基准目标名义（USD）按{legIndices == null ? '本次选择的比例' : ' Pair 固定权重'}分配：{descriptor.coins[0]} × {targetWeights[0]}，{descriptor.coins[1]} × {targetWeights[1]}。默认方向 {descriptor.coins[0]} 多 / {descriptor.coins[1]} 空。使用账户配置中的托管 API Wallet，先预览差额，再输入基准目标金额确认执行。
             {legIndices != null && <span className="text-amber-700">本次仅调整 {legIndices.map((index) => descriptor.coins[index]).join('、')}，另一腿保持不动。</span>}
+            {spotLeg && <span className="block text-muted-foreground">{spotLeg.coin}/{spotLeg.quote} 是现货腿，与其他 Pair 的 BTC 永续仓位分开；买入只使用已有现货 {spotLeg.quote}，不会自动从永续账户划转。</span>}
             {' '}<Link className="text-primary underline underline-offset-4" to="/hyperliquid/adjustment-guide">查看使用说明</Link>
           </p>
           <p className="text-sm" aria-label="签名方式">签名方式：托管 API Wallet</p>
@@ -231,6 +242,18 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
             <p className="text-sm text-muted-foreground">请先添加并选择账户，再计算调仓差额。</p>
           ) : (
             <form className="flex flex-col items-stretch gap-2 sm:flex-row sm:flex-wrap sm:items-end" onSubmit={requestPreview}>
+              {legIndices == null && <label className="grid w-full gap-1 text-sm sm:w-auto">
+                <span>目标名义比例（{descriptor.coins[0]} : {descriptor.coins[1]}）</span>
+                <select aria-label="目标名义比例" className="h-10 rounded-md border bg-background px-3" value={targetWeights.join(':')} disabled={busy} onChange={(event) => {
+                  setTargetWeights(event.target.value.split(':') as [string, string]);
+                  setReport(null);
+                  setConfirmation('');
+                  setActionError('');
+                  preview.reset();
+                }}>
+                  {weightOptions.map(weights => <option key={weights.join(':')} value={weights.join(':')}>{weights[0]} : {weights[1]}</option>)}
+                </select>
+              </label>}
               <label className="grid w-full gap-1 text-sm sm:w-auto">
                 <span>最大允许滑点</span>
                 <select aria-label="最大允许滑点" className="h-10 rounded-md border bg-background px-3" value={slippageBps} disabled={busy} onChange={(event) => {
@@ -314,7 +337,7 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
                       <td className="py-1.5 pr-4 font-medium">{leg.coin}（{leg.position_side === 'long' ? '多' : '空'}）</td>
                       <td className="pr-4 font-mono">{leg.current_notional}</td>
                       <td className="pr-4 font-mono">{leg.estimated_target_notional}</td>
-                      <td className="pr-4">{actionLabel(leg.action, leg.reduce_only)}</td>
+                      <td className="pr-4">{actionLabel(leg.action, adjustmentLegReducesExposure(leg))}</td>
                       <td className="pr-4 font-mono">{leg.order_qty}</td>
                       <td className="pr-4 font-mono">{leg.mid_px}</td>
                       <td className="pr-4 font-mono">{leg.action === 'none' ? '—' : leg.protect_px}</td>

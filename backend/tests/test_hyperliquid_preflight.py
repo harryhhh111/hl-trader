@@ -10,11 +10,12 @@ from fastapi.testclient import TestClient
 
 from hl_app.auth import AuthError, require_session
 from hl_app.routes import hyperliquid
+from hl_app.services import hyperliquid_pairs as pairs
 from hl_app.services import hyperliquid_preflight as preflight
 from hl_app.services.hyperliquid_adjustments import AdjustmentError
 
 from .test_hyperliquid_leverage import configured  # noqa: F401
-from .test_hyperliquid_pairs import ADDRESS_LOWER
+from .test_hyperliquid_pairs import ADDRESS_LOWER, mixed_config
 
 
 def payload(revision):
@@ -80,6 +81,24 @@ def test_only_isolated_exception_and_reported_violations(configured, monkeypatch
     response["legs"][1].update(leverage=4, ready_for_increase=False, diagnostics=["请降至 3x"])
     response["ready_for_increase"] = False
     assert not collect(configured)["ready_for_increase"]
+
+
+def test_spot_perp_preflight_validates_distinct_leg_contracts(configured):
+    descriptor, _ = pairs._validate_pair(mixed_config()["pairs"][2], set())
+    response = payload(configured)
+    response["pair_id"] = "btc-mstr"
+    response["legs"] = [
+        {"coin": "UBTC", "market_type": "spot", "margin_mode": "spot", "leverage": 1,
+         "market_max_leverage": 1, "cross_available": False, "available_quote": "100.5",
+         "ready_for_increase": True, "diagnostics": []},
+        {"coin": "xyz:MSTR", "market_type": "perp", "margin_mode": "isolated", "leverage": 3,
+         "market_max_leverage": 10, "cross_available": False, "available_quote": None,
+         "ready_for_increase": True, "diagnostics": []},
+    ]
+    assert preflight._validate(response, descriptor, ADDRESS_LOWER, configured)["legs"][0]["available_quote"] == "100.5"
+    response["legs"][0]["available_quote"] = "-1"
+    with pytest.raises(AdjustmentError, match="现货"):
+        preflight._validate(response, descriptor, ADDRESS_LOWER, configured)
 
 
 def test_collection_failure_cannot_reuse_success(configured, monkeypatch):

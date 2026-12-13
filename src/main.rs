@@ -149,6 +149,9 @@ enum Commands {
         max_notional: String,
         #[arg(long, default_value_t = execution_price::DEFAULT_SLIPPAGE_BPS, value_parser = clap::value_parser!(u32).range(1..=50))]
         max_slippage_bps: u32,
+        /// 本次调仓的目标腿权重；按 coins 顺序重复两次，缺省使用 pair 配置。
+        #[arg(long = "target-leg-weight")]
+        target_leg_weights: Vec<String>,
         /// 仅调整指定腿（0 或 1）；可重复，默认两腿。
         #[arg(long = "leg-index")]
         leg_indices: Vec<usize>,
@@ -164,6 +167,8 @@ enum Commands {
         /// 托管请求的持久化 UUID；写入发送前回执。
         #[arg(long, requires = "execute")]
         request_id: Option<String>,
+        #[arg(long, hide = true)]
+        active_accounts_checked: bool,
         #[arg(long)]
         execute: bool,
         #[arg(long, required = true)]
@@ -188,6 +193,9 @@ enum Commands {
         max_notional: String,
         #[arg(long, default_value_t = execution_price::DEFAULT_SLIPPAGE_BPS, value_parser = clap::value_parser!(u32).range(1..=50))]
         max_slippage_bps: u32,
+        /// 本次调仓的目标腿权重；按 coins 顺序重复两次，缺省使用 pair 配置。
+        #[arg(long = "target-leg-weight")]
+        target_leg_weights: Vec<String>,
         /// 仅调整指定腿（0 或 1）；可重复，默认两腿。
         #[arg(long = "leg-index")]
         leg_indices: Vec<usize>,
@@ -195,6 +203,8 @@ enum Commands {
         state_dir: PathBuf,
         #[arg(long)]
         signer: String,
+        #[arg(long, hide = true)]
+        active_accounts_checked: bool,
         #[arg(long, required = true)]
         json: bool,
     },
@@ -210,6 +220,9 @@ enum Commands {
         max_notional: String,
         #[arg(long, default_value_t = execution_price::DEFAULT_SLIPPAGE_BPS, value_parser = clap::value_parser!(u32).range(1..=50))]
         max_slippage_bps: u32,
+        /// 本次调仓的目标腿权重；按 coins 顺序重复两次，缺省使用 pair 配置。
+        #[arg(long = "target-leg-weight")]
+        target_leg_weights: Vec<String>,
         /// 仅调整指定腿（0 或 1）；可重复，默认两腿。
         #[arg(long = "leg-index")]
         leg_indices: Vec<usize>,
@@ -222,6 +235,8 @@ enum Commands {
         /// JSON 数组：[{"leg_index":0,"signature":"0x..."}]。
         #[arg(long)]
         signatures: String,
+        #[arg(long, hide = true)]
+        active_accounts_checked: bool,
         #[arg(long, required = true)]
         json: bool,
     },
@@ -414,11 +429,13 @@ async fn main() -> ExitCode {
             notional,
             max_notional,
             max_slippage_bps,
+            target_leg_weights,
             leg_indices,
             secret_file,
             secret_fd,
             state_dir,
             request_id,
+            active_accounts_checked,
             execute,
             json: _,
         } => {
@@ -430,11 +447,13 @@ async fn main() -> ExitCode {
                     notional,
                     max_notional,
                     max_slippage_bps,
+                    target_leg_weights,
                     leg_indices,
                     secret_file,
                     secret_fd,
                     state_dir,
                     request_id,
+                    active_accounts_checked,
                     execute,
                 },
             )
@@ -447,9 +466,11 @@ async fn main() -> ExitCode {
             notional,
             max_notional,
             max_slippage_bps,
+            target_leg_weights,
             leg_indices,
             state_dir,
             signer,
+            active_accounts_checked,
             json: _,
         } => {
             cmd_adjust_prepare(
@@ -460,9 +481,11 @@ async fn main() -> ExitCode {
                     notional,
                     max_notional,
                     max_slippage_bps,
+                    target_leg_weights,
                     leg_indices,
                     state_dir,
                     signer,
+                    active_accounts_checked,
                 },
             )
             .await
@@ -473,11 +496,13 @@ async fn main() -> ExitCode {
             notional,
             max_notional,
             max_slippage_bps,
+            target_leg_weights,
             leg_indices,
             state_dir,
             signer,
             action_id,
             signatures,
+            active_accounts_checked,
             json: _,
         } => {
             cmd_adjust_submit(
@@ -488,9 +513,11 @@ async fn main() -> ExitCode {
                     notional,
                     max_notional,
                     max_slippage_bps,
+                    target_leg_weights,
                     leg_indices,
                     state_dir,
                     signer,
+                    active_accounts_checked,
                 },
                 action_id,
                 signatures,
@@ -1254,11 +1281,13 @@ struct AdjustCommand {
     notional: String,
     max_notional: String,
     max_slippage_bps: u32,
+    target_leg_weights: Vec<String>,
     leg_indices: Vec<usize>,
     secret_file: Option<PathBuf>,
     secret_fd: Option<std::os::fd::RawFd>,
     state_dir: Option<PathBuf>,
     request_id: Option<String>,
+    active_accounts_checked: bool,
     execute: bool,
 }
 
@@ -1274,6 +1303,44 @@ fn leg_selection(indices: &[usize]) -> Result<[bool; 2], String> {
         selected[*index] = true;
     }
     Ok(selected)
+}
+
+fn target_weight_overrides(values: &[String]) -> Result<Option<[Decimal; 2]>, String> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    if values.len() != 2 {
+        return Err("--target-leg-weight 必须按 coins 顺序分别指定两次".into());
+    }
+    let parsed = [values[0].parse::<Decimal>(), values[1].parse::<Decimal>()];
+    let weights = match parsed {
+        [Ok(first), Ok(second)] => [first, second],
+        _ => return Err("--target-leg-weight 必须是合法十进制数".into()),
+    };
+    if weights
+        .iter()
+        .any(|weight| *weight <= Decimal::ZERO || *weight > Decimal::ONE)
+        || !weights.contains(&Decimal::ONE)
+    {
+        return Err("--target-leg-weight 必须在 (0, 1] 内，且至少一腿为 1".into());
+    }
+    Ok(Some(weights))
+}
+
+fn check_unresolved_shared_markets(
+    config: &dashboard::config::DashboardConfig,
+    pair_id: &str,
+    active_accounts_checked: bool,
+) -> Result<(), String> {
+    let conflicts = config.unresolved_shared_market_pairs(pair_id);
+    if active_accounts_checked || conflicts.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "同一账户的交易市场可能由多个 Pair 共用（{}、{}）；动态账户归属未经核对，且策略分账与组合调仓尚未启用",
+        pair_id,
+        conflicts.join("、")
+    ))
 }
 
 fn valid_request_id(value: &str) -> bool {
@@ -1368,26 +1435,38 @@ async fn cmd_adjust(config_path: &std::path::Path, command: AdjustCommand) -> Ex
         notional,
         max_notional,
         max_slippage_bps,
+        target_leg_weights,
         leg_indices,
         secret_file,
         secret_fd,
         state_dir,
         request_id,
+        active_accounts_checked,
         execute,
     } = command;
     let config = match dashboard::config::load(config_path) {
         Ok(config) => config,
         Err(error) => return usage_err(format!("pair 配置错误: {error}")),
     };
-    let pair = match config.enabled_pair(&pair_id) {
-        Some(pair) => pair,
+    let mut pair = match config.enabled_pair(&pair_id) {
+        Some(pair) => pair.clone(),
         None => return usage_err(format!("未知或停用的 pair: {pair_id}")),
     };
+    if let Some(weights) = match target_weight_overrides(&target_leg_weights) {
+        Ok(weights) => weights,
+        Err(error) => return usage_err(error),
+    } {
+        pair.descriptor.target_leg_weights = weights;
+    }
     let account = match address.parse::<Address>() {
         Ok(account) if account != Address::ZERO => account,
         Ok(_) => return usage_err("账户地址不能是零地址"),
         Err(error) => return usage_err(format!("账户地址非法: {error}")),
     };
+    if let Err(error) = check_unresolved_shared_markets(&config, &pair_id, active_accounts_checked)
+    {
+        return usage_err(error);
+    }
     let target = match notional.parse::<Decimal>() {
         Ok(target) => target,
         Err(error) => return usage_err(format!("--notional 非法: {error}")),
@@ -1435,7 +1514,7 @@ async fn cmd_adjust(config_path: &std::path::Path, command: AdjustCommand) -> Ex
     };
     let adapter = Adapter::for_network(pair.descriptor.network);
     let request = adjust::AdjustRequest {
-        pair,
+        pair: &pair,
         config_path,
         config_revision: &config.revision,
         account,
@@ -1476,9 +1555,11 @@ struct BrowserCommand {
     notional: String,
     max_notional: String,
     max_slippage_bps: u32,
+    target_leg_weights: Vec<String>,
     leg_indices: Vec<usize>,
     state_dir: PathBuf,
     signer: String,
+    active_accounts_checked: bool,
 }
 
 struct BrowserContext {
@@ -1519,15 +1600,26 @@ fn load_browser_context(
         Ok(config) => config,
         Err(error) => return Err(usage_err(format!("pair 配置错误: {error}"))),
     };
-    let pair = match config.enabled_pair(&command.pair_id) {
+    let mut pair = match config.enabled_pair(&command.pair_id) {
         Some(pair) => pair.clone(),
         None => return Err(usage_err(format!("未知或停用的 pair: {}", command.pair_id))),
     };
+    if let Some(weights) = match target_weight_overrides(&command.target_leg_weights) {
+        Ok(weights) => weights,
+        Err(error) => return Err(usage_err(error)),
+    } {
+        pair.descriptor.target_leg_weights = weights;
+    }
     let account = match command.address.parse::<Address>() {
         Ok(account) if account != Address::ZERO => account,
         Ok(_) => return Err(usage_err("账户地址不能是零地址")),
         Err(error) => return Err(usage_err(format!("账户地址非法: {error}"))),
     };
+    if let Err(error) =
+        check_unresolved_shared_markets(&config, &command.pair_id, command.active_accounts_checked)
+    {
+        return Err(usage_err(error));
+    }
     let signer = match command.signer.parse::<Address>() {
         Ok(signer) if signer != Address::ZERO && signer != account => signer,
         Ok(_) => return Err(usage_err("签名地址必须是非零且不同于交易账户的 API Wallet")),
@@ -2065,5 +2157,54 @@ async fn cmd_margin(
             unknown_result(&format!("coin={coin}"), &e.to_string())
         }
         Err(e) => runtime_err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_weight_overrides_are_ordered_and_validated() {
+        let cli = Cli::try_parse_from([
+            "hl-trader",
+            "adjust",
+            "--pair",
+            "mu-sndk",
+            "--address",
+            "0x0000000000000000000000000000000000000001",
+            "--notional",
+            "2000",
+            "--max-notional",
+            "5000",
+            "--target-leg-weight",
+            "0.9",
+            "--target-leg-weight",
+            "1",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Adjust {
+                target_leg_weights, ..
+            } => {
+                assert_eq!(target_leg_weights, ["0.9", "1"]);
+            }
+            _ => panic!("expected adjust command"),
+        }
+        assert_eq!(target_weight_overrides(&[]).unwrap(), None);
+        assert_eq!(
+            target_weight_overrides(&["0.9".into(), "1".into()]).unwrap(),
+            Some([Decimal::new(9, 1), Decimal::ONE])
+        );
+        for values in [
+            vec!["1".into()],
+            vec!["0".into(), "1".into()],
+            vec!["1.1".into(), "1".into()],
+            vec!["0.9".into(), "0.9".into()],
+            vec!["invalid".into(), "1".into()],
+        ] {
+            assert!(target_weight_overrides(&values).is_err());
+        }
     }
 }

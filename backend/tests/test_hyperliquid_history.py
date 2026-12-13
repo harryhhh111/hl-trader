@@ -118,6 +118,18 @@ def test_history_accepts_not_sent_legs(tmp_path) -> None:
     assert [leg["status"] for leg in result["items"][0]["legs"]] == ["rejected", "not_sent"]
 
 
+def test_history_preserves_spot_reduction_separately_from_wire_flag(tmp_path) -> None:
+    directory = tmp_path / "nbis-crwv" / ACCOUNT
+    action_id = "adjust-0x" + "e" * 32
+    value = report(action_id, "2026-11-12T07:02:25Z")
+    value["legs"][0]["reduces_position"] = True
+    write_report(directory, action_id, value, current=True)
+    result = history.read_history(str(tmp_path), DESCRIPTOR, ACCOUNT)
+    assert result["items"][0]["legs"][0]["reduce_only"] is False
+    assert result["items"][0]["legs"][0]["reduces_position"] is True
+    assert result["items"][0]["legs"][1]["reduces_position"] is False
+
+
 def test_missing_history_directory_is_empty(tmp_path) -> None:
     result = history.read_history(str(tmp_path), DESCRIPTOR, ACCOUNT)
     assert result == {

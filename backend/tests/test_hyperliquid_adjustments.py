@@ -13,6 +13,7 @@ from hl_app.routes import hyperliquid
 from hl_app.services import hyperliquid_accounts as accounts
 from hl_app.services import hyperliquid_adjustments as adjustments
 from hl_app.services import hyperliquid_pairs as pairs
+from hl_app.services import hyperliquid_managed_adjustments as managed
 
 from .test_hyperliquid_pairs import ADDRESS_LOWER, VALID
 
@@ -61,11 +62,39 @@ def test_custom_slippage_reaches_cli_and_report_must_confirm_it(configured):
     descriptor = next(item for item in pairs.load_pairs()[1] if item["id"] == "nbis-crwv")
     argv = adjustments._base_argv(descriptor, ADDRESS_LOWER, Decimal("2000"), "adjust", max_slippage_bps=10)
     assert argv[argv.index("--max-slippage-bps") + 1] == "10"
+    assert "--active-accounts-checked" in argv
     for payload in (report(configured), {key: value for key, value in report(configured).items() if key != "max_slippage_bps"}):
         with pytest.raises(adjustments.AdjustmentError, match="未确认本次最大滑点"):
             adjustments._parse_report(json.dumps(payload), descriptor, ADDRESS_LOWER, Decimal("2000"), max_slippage_bps=10)
     payload = {**report(configured), "max_slippage_bps": 10}
     assert adjustments._parse_report(json.dumps(payload), descriptor, ADDRESS_LOWER, Decimal("2000"), max_slippage_bps=10) == payload
+
+
+def test_custom_weights_reach_cli_and_bind_result_identity(configured) -> None:
+    descriptor = next(item for item in pairs.load_pairs()[1] if item["id"] == "nbis-crwv")
+    custom = adjustments._with_target_leg_weights(descriptor, ["0.90", "1"])
+    assert descriptor["target_leg_weights"] == ["1", "1"]
+    assert custom["target_leg_weights"] == ["0.9", "1"]
+    argv = adjustments._base_argv(custom, ADDRESS_LOWER, Decimal("2000"), "adjust")
+    positions = [index for index, value in enumerate(argv) if value == "--target-leg-weight"]
+    assert [argv[index + 1] for index in positions] == ["0.9", "1"]
+    weighted = {**report(configured), "target_leg_weights": ["0.9", "1"]}
+    assert adjustments._parse_report(json.dumps(weighted), custom, ADDRESS_LOWER, Decimal("2000")) == weighted
+    with pytest.raises(adjustments.AdjustmentError, match="身份校验失败"):
+        adjustments._parse_report(json.dumps(weighted), descriptor, ADDRESS_LOWER, Decimal("2000"))
+    default_hash = managed._payload_hash(descriptor, ADDRESS_LOWER, Decimal("2000"), configured, 1, [0, 1])
+    custom_hash = managed._payload_hash(custom, ADDRESS_LOWER, Decimal("2000"), configured, 1, [0, 1])
+    assert default_hash != custom_hash
+
+
+@pytest.mark.parametrize(
+    "value",
+    [["0", "1"], ["1.1", "1"], ["0.9", "0.9"], ["NaN", "1"], ["0.9"], [0.9, "1"], "0.9,1"],
+)
+def test_invalid_custom_weights_are_rejected(value) -> None:
+    with pytest.raises(adjustments.AdjustmentError, match="target_leg_weights") as error:
+        adjustments._with_target_leg_weights({}, value)
+    assert error.value.status_code == 422
 
 
 def test_preview_resolves_active_identity_and_passes_decimal_target(configured, monkeypatch) -> None:
@@ -115,6 +144,39 @@ def test_stale_revision_or_account_is_rejected_before_running(configured, monkey
     with pytest.raises(adjustments.AdjustmentError, match="账户已变化") as error:
         adjustments.preview("postgresql://runtime", "nbis-crwv", "0x" + "1" * 40, configured, "2000")
     assert error.value.status_code == 409
+
+
+def test_dynamic_shared_market_uses_actual_active_accounts(configured, monkeypatch, tmp_path) -> None:
+    data = json.loads(json.dumps(VALID))
+    data["pairs"].append({
+        "id": "eth-btc", "label": "ETH / BTC", "enabled": True, "network": "mainnet",
+        "dex": "", "coins": ["ETH", "BTC"], "account_address": None, "unlock_anchors": None,
+    })
+    path = tmp_path / "shared-pairs.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setenv("HL_APP_PAIRS_CONFIG", str(path))
+    pairs.clear_cache()
+    revision = pairs.load_pairs()[0]
+    bindings = {"hype-btc": ADDRESS_LOWER, "eth-btc": ADDRESS_LOWER}
+
+    def active(_url, descriptors, _owner=None):
+        return [
+            {**item, "account_address": bindings.get(item["id"], item["account_address"])}
+            for item in descriptors
+        ]
+
+    monkeypatch.setattr(accounts, "apply_active_accounts", active)
+    monkeypatch.setattr(adjustments, "_run", lambda *_args, **_kwargs: pytest.fail("must not run"))
+    with pytest.raises(adjustments.AdjustmentError, match="多个 Pair 共用") as error:
+        adjustments.preview("postgresql://runtime", "hype-btc", ADDRESS_LOWER, revision, "2000")
+    assert error.value.status_code == 409
+    assert "eth-btc" in error.value.detail and "BTC" in error.value.detail
+
+    bindings["eth-btc"] = "0x0000000000000000000000000000000000000044"
+    descriptor, account = adjustments._resolve(
+        "postgresql://runtime", "hype-btc", ADDRESS_LOWER, revision,
+    )
+    assert descriptor["id"] == "hype-btc" and account == ADDRESS_LOWER
 
 
 def test_execute_requires_exact_confirmation_and_clears_snapshot_cache(configured, monkeypatch) -> None:
@@ -177,11 +239,16 @@ def test_http_preview_and_execute_contract(configured, monkeypatch) -> None:
     app.include_router(hyperliquid.router, prefix="/api/v1")
     app.dependency_overrides[require_session] = lambda: None
     client = TestClient(app)
-    monkeypatch.setattr(adjustments, "_run", lambda _descriptor, _account, _target, execute, **_kwargs: report(
-        configured, "succeeded" if execute else "preview",
-    ))
+    calls = []
+
+    def run(descriptor, _account, _target, execute, **_kwargs):
+        calls.append(descriptor["target_leg_weights"])
+        return {**report(configured, "succeeded" if execute else "preview"), "target_leg_weights": descriptor["target_leg_weights"]}
+
+    monkeypatch.setattr(adjustments, "_run", run)
     body = {
         "target_notional": "2000",
+        "target_leg_weights": ["0.9", "1"],
         "max_slippage_bps": 5,
         "account_address": ADDRESS_LOWER,
         "config_revision": configured,
@@ -196,6 +263,7 @@ def test_http_preview_and_execute_contract(configured, monkeypatch) -> None:
     )
     assert execute.status_code == 200
     assert execute.json()["data"]["status"] == "succeeded"
+    assert calls == [["0.9", "1"], ["0.9", "1"]]
     assert client.post(
         "/api/v1/hyperliquid/pairs/nbis-crwv/adjustments/preview",
         json={**body, "unexpected": True},

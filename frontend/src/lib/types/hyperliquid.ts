@@ -96,12 +96,21 @@ export interface HlV2Block {
   diagnostics: string[];
 }
 
+export interface HlPairLeg {
+  kind: 'spot' | 'perp';
+  dex: string;
+  coin: string;
+  quote?: string;
+  token_id?: string;
+}
+
 export interface HlPairDescriptor {
   id: string;
   label: string;
   network: 'mainnet' | 'testnet';
   dex: string;
   coins: [string, string];
+  legs?: [HlPairLeg, HlPairLeg];
   account_address: string | null;
   target_leg_weights: [string, string];
   unlocks_enabled: boolean;
@@ -152,8 +161,10 @@ export interface HlWalletChallenge {
 
 export interface HlV2Position {
   coin: string;
+  market_type?: 'spot' | 'perp';
   side: 'long' | 'short';
   size: string;
+  available_size?: string | null;
   entry_px: string | null;
   mark_px: string | null;
   notional: string | null;
@@ -235,6 +246,47 @@ export interface HlPairSnapshot {
     ratio: HlV2RatioBlock;
     unlocks: HlV2UnlocksBlock | null;
   };
+}
+
+export interface HlPortfolioMarket {
+  account_address: string;
+  network: 'mainnet' | 'testnet';
+  market_type: 'spot' | 'perp';
+  dex: string;
+  coin: string;
+  token_id: string | null;
+  underlying: string;
+  pair_ids: string[];
+  signed_size: string | null;
+  mark_px: string | null;
+  net_notional: string | null;
+  gross_notional: string | null;
+  queried_at: string;
+}
+
+export interface HlPortfolioItem {
+  underlying: string;
+  net_size: string | null;
+  net_notional: string | null;
+  gross_notional: string | null;
+  markets: HlPortfolioMarket[];
+}
+
+export interface HlPortfolioExposure {
+  schema_version: 1;
+  config_revision: string;
+  status: HlV2Status;
+  queried_at: string | null;
+  totals: { net_notional: string | null; gross_notional: string | null };
+  items: HlPortfolioItem[];
+  accounts: {
+    account_address: string;
+    status: 'ok' | 'partial';
+    net_notional: string | null;
+    gross_notional: string | null;
+  }[];
+  diagnostics: string[];
+  market_count: number;
 }
 
 export interface HlV2Announcements {
@@ -386,6 +438,7 @@ export type HlAdjustmentLegStatus = 'not_required' | 'prepared' | 'not_sent' | '
 
 export interface HlAdjustmentLeg {
   coin: string;
+  market_type?: 'spot' | 'perp';
   position_side: 'long' | 'short';
   current_size: string;
   current_notional: string;
@@ -397,6 +450,7 @@ export interface HlAdjustmentLeg {
   protect_px: string;
   depth?: { book_time_ms: number; available_qty: string; required_qty: string; estimated_avg_px: string; worst_fill_px: string };
   reduce_only: boolean;
+  reduces_position?: boolean;
   asset: number;
   nonce: number | null;
   cloid: string | null;
@@ -468,6 +522,7 @@ export interface HlTradeHistoryLeg {
   position_side: 'long' | 'short';
   action: 'buy' | 'sell' | 'none';
   reduce_only: boolean;
+  reduces_position?: boolean;
   order_qty: string;
   protect_px: string;
   status: HlAdjustmentLegStatus;
@@ -510,10 +565,12 @@ export interface HlOrderPreflight {
   ready_for_increase: boolean;
   legs: {
     coin: string;
-    margin_mode: 'cross' | 'isolated';
+    market_type?: 'spot' | 'perp';
+    margin_mode: 'cross' | 'isolated' | 'spot';
     leverage: number;
     market_max_leverage: number;
     cross_available: boolean;
+    available_quote?: string | null;
     ready_for_increase: boolean;
     diagnostics: string[];
   }[];

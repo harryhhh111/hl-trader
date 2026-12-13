@@ -3,7 +3,23 @@ use hypersdk::hypercore::{PerpMarket, types::Side};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::hyperliquid::OrderBookView;
+use crate::hyperliquid::{OrderBookView, TradeMarket};
+
+pub trait LimitMarket {
+    fn conservative_round(&self, side: Side, price: Decimal) -> Option<Decimal>;
+}
+
+impl LimitMarket for PerpMarket {
+    fn conservative_round(&self, side: Side, price: Decimal) -> Option<Decimal> {
+        self.round_by_side(side, price, true)
+    }
+}
+
+impl LimitMarket for TradeMarket {
+    fn conservative_round(&self, side: Side, price: Decimal) -> Option<Decimal> {
+        self.round_by_side(side, price)
+    }
+}
 
 pub const DEFAULT_SLIPPAGE_BPS: u32 = 5;
 pub const MAX_SLIPPAGE_BPS: u32 = 50;
@@ -17,8 +33,8 @@ pub struct DepthCheck {
     pub worst_fill_px: Decimal,
 }
 
-pub fn limit_price(
-    market: &PerpMarket,
+pub fn limit_price<M: LimitMarket>(
+    market: &M,
     buy: bool,
     reference: Decimal,
     bps: u32,
@@ -35,7 +51,7 @@ pub fn limit_price(
         };
     // Conservative rounding keeps the signed price INSIDE the user's bound.
     market
-        .round_by_side(if buy { Side::Bid } else { Side::Ask }, raw, true)
+        .conservative_round(if buy { Side::Bid } else { Side::Ask }, raw)
         .filter(|p| *p > Decimal::ZERO && if buy { *p <= raw } else { *p >= raw })
         .ok_or_else(|| "无法在最大滑点范围内得到合法保护价".into())
 }

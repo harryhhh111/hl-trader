@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, NETWORK};
 use crate::hyperliquid::{
-    AccountView, Adapter, AdapterError, BboView, OrderIntent, PlaceOutcome, cloid_hex, find_market,
-    now_epoch_ms, parse_cloid,
+    AccountView, Adapter, AdapterError, BboView, OrderIntent, PlaceOutcome, TradeMarket, cloid_hex,
+    find_market, now_epoch_ms, parse_cloid,
 };
 
 pub const LONG_COIN: &str = "HYPE";
@@ -461,9 +461,25 @@ pub(crate) enum LegResult {
     Unknown(String),
 }
 
+pub(crate) trait OrderMarket {
+    fn order_asset(&self) -> usize;
+}
+
+impl OrderMarket for PerpMarket {
+    fn order_asset(&self) -> usize {
+        self.index
+    }
+}
+
+impl OrderMarket for TradeMarket {
+    fn order_asset(&self) -> usize {
+        self.asset()
+    }
+}
+
 /// 一条待发送的 IOC 腿（cloid 由调用方给出，与状态文件记录的意图一致）。
-pub(crate) struct LegSend<'m> {
-    pub market: &'m PerpMarket,
+pub(crate) struct LegSend<'m, M: OrderMarket> {
+    pub market: &'m M,
     pub buy: bool,
     pub qty: Decimal,
     pub protect_px: Decimal,
@@ -472,13 +488,13 @@ pub(crate) struct LegSend<'m> {
 }
 
 /// 发送单条 IOC 腿。
-pub(crate) async fn send_leg(
+pub(crate) async fn send_leg<M: OrderMarket>(
     adapter: &Adapter,
     signer: &PrivateKeySigner,
-    leg: &LegSend<'_>,
+    leg: &LegSend<'_, M>,
 ) -> LegResult {
     let intent = OrderIntent {
-        asset: leg.market.index,
+        asset: leg.market.order_asset(),
         buy: leg.buy,
         price: leg.protect_px,
         size: leg.qty,

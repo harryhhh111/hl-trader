@@ -14,6 +14,7 @@ from ..services import hyperliquid_leverage as leverage_service
 from ..services import hyperliquid_margin as margin_service
 from ..services import hyperliquid_preflight as preflight_service
 from ..services import hyperliquid_pairs as pairs_service
+from ..services import hyperliquid_portfolio as portfolio_service
 from ..services import hyperliquid_quotes as quotes_service
 from ..services import hyperliquid_risk as risk_service
 from ..services import hyperliquid_rebalance as rebalance_service
@@ -43,6 +44,7 @@ class AdjustmentPreview(BaseModel):
     account_address: str = Field(min_length=42, max_length=42)
     config_revision: str = Field(min_length=64, max_length=64)
     max_slippage_bps: int = Field(default=5, ge=1, le=50, strict=True)
+    target_leg_weights: list[str] | None = Field(default=None, min_length=2, max_length=2)
     leg_indices: list[int] | None = Field(default=None, max_length=2)
 
     model_config = {"extra": "forbid"}
@@ -224,6 +226,21 @@ def hyperliquid_pairs(request: Request) -> dict:
         raise _config_error(exc) from exc
     except Exception as exc:
         raise _account_error(exc) from exc
+
+
+@router.get("/hyperliquid/portfolio/exposure")
+def hyperliquid_portfolio_exposure(request: Request) -> dict:
+    try:
+        return {"data": portfolio_service.get_portfolio_exposure(
+            request.app.state.settings.database_url, _owner(request),
+        )}
+    except pairs_service.PairsConfigError as exc:
+        raise _config_error(exc) from exc
+    except HyperliquidUnavailable as exc:
+        raise _unavailable(exc, "基金敞口暂不可用") from exc
+    except Exception as exc:
+        logger.exception("hyperliquid portfolio exposure failed")
+        raise HTTPException(503, "基金敞口暂不可用") from exc
 
 
 @router.get("/hyperliquid/pairs/{pair_id}/accounts")
@@ -491,7 +508,7 @@ def preview_pair_adjustment(pair_id: str, body: AdjustmentPreview, request: Requ
             body.account_address,
             body.config_revision,
             body.target_notional,
-            _owner(request), body.leg_indices, max_slippage_bps=body.max_slippage_bps,
+            _owner(request), body.leg_indices, max_slippage_bps=body.max_slippage_bps, target_leg_weights=body.target_leg_weights,
         )
         return {"data": report}
     except adjustments_service.AdjustmentError as exc:
@@ -509,7 +526,7 @@ def preview_managed_adjustment(pair_id: str, body: ManagedAdjustmentPreview, req
         return {"data": managed_adjustments_service.preview_managed(
             request.app.state.settings.database_url, pair_id, body.account_address,
             body.config_revision, body.target_notional, body.request_id,
-            body.wallet_version, request.state.session, body.leg_indices, max_slippage_bps=body.max_slippage_bps,
+            body.wallet_version, request.state.session, body.leg_indices, max_slippage_bps=body.max_slippage_bps, target_leg_weights=body.target_leg_weights,
         )}
     except adjustments_service.AdjustmentError as exc:
         raise HTTPException(exc.status_code, exc.detail) from exc
@@ -523,7 +540,7 @@ def execute_managed_adjustment(pair_id: str, body: ManagedAdjustmentExecute, req
         result, status = managed_adjustments_service.execute_managed(
             request.app.state.settings.database_url, pair_id, body.account_address,
             body.config_revision, body.target_notional, body.confirmation,
-            body.request_id, body.wallet_version, request.state.session, body.leg_indices, max_slippage_bps=body.max_slippage_bps,
+            body.request_id, body.wallet_version, request.state.session, body.leg_indices, max_slippage_bps=body.max_slippage_bps, target_leg_weights=body.target_leg_weights,
         )
         _record_risk_result(request, pair_id, body.account_address, result)
         _record_rebalance_result(request, pair_id, body.account_address, result)
@@ -569,7 +586,7 @@ def prepare_browser_adjustment(pair_id: str, body: BrowserAdjustmentPrepare, req
             body.config_revision,
             body.target_notional,
             body.expected_signer,
-            _owner(request), body.leg_indices, max_slippage_bps=body.max_slippage_bps,
+            _owner(request), body.leg_indices, max_slippage_bps=body.max_slippage_bps, target_leg_weights=body.target_leg_weights,
         )
         return {"data": report}
     except adjustments_service.AdjustmentError as exc:
@@ -593,7 +610,7 @@ def submit_browser_adjustment(pair_id: str, body: BrowserAdjustmentSubmit, reque
             body.expected_signer,
             body.action_id,
             [item.model_dump() for item in body.signatures],
-            _owner(request), body.leg_indices, max_slippage_bps=body.max_slippage_bps,
+            _owner(request), body.leg_indices, max_slippage_bps=body.max_slippage_bps, target_leg_weights=body.target_leg_weights,
         )
         _record_risk_result(request, pair_id, body.account_address, report)
         _record_rebalance_result(request, pair_id, body.account_address, report)
@@ -617,7 +634,7 @@ def execute_pair_adjustment(pair_id: str, body: AdjustmentExecute, request: Requ
             body.config_revision,
             body.target_notional,
             body.confirmation,
-            _owner(request), body.leg_indices, max_slippage_bps=body.max_slippage_bps,
+            _owner(request), body.leg_indices, max_slippage_bps=body.max_slippage_bps, target_leg_weights=body.target_leg_weights,
         )
         _record_risk_result(request, pair_id, body.account_address, report)
         _record_rebalance_result(request, pair_id, body.account_address, report)

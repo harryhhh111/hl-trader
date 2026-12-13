@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use hypersdk::Address;
 use hypersdk::hypercore::types::{
-    BasicOrder, CandleInterval, ClearinghouseState, UserFundingEntry,
+    BasicOrder, CandleInterval, ClearinghouseState, UserBalance, UserFundingEntry,
 };
-use hypersdk::hypercore::{Chain, HttpClient};
+use hypersdk::hypercore::{Chain, HttpClient, SpotMarket};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -141,6 +141,24 @@ impl InfoClient {
     ) -> Result<serde_json::Value, String> {
         self.client
             .meta_and_asset_ctxs(dex.map(str::to_string))
+            .await
+            .map_err(|e| classify(&e))
+    }
+
+    pub async fn spot_markets(&self) -> Result<Vec<SpotMarket>, String> {
+        self.client.spot().await.map_err(|e| classify(&e))
+    }
+
+    pub async fn spot_balances(&self, user: Address) -> Result<Vec<UserBalance>, String> {
+        self.client
+            .user_balances(user)
+            .await
+            .map_err(|e| classify(&e))
+    }
+
+    pub async fn spot_meta_and_asset_ctxs(&self) -> Result<serde_json::Value, String> {
+        self.client
+            .spot_meta_and_asset_ctxs()
             .await
             .map_err(|e| classify(&e))
     }

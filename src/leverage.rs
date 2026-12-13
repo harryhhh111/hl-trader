@@ -144,13 +144,18 @@ fn validate_request(
             "必须使用与原交易账户不同的 API Wallet 地址".into(),
         ));
     }
-    if !request
-        .pair
-        .descriptor
-        .coins
-        .iter()
-        .any(|coin| coin == request.coin)
-    {
+    if request.pair.descriptor.perp_leg(request.coin).is_none() {
+        if request
+            .pair
+            .descriptor
+            .coins
+            .iter()
+            .any(|coin| coin == request.coin)
+        {
+            return Err(AdjustError::Refused(
+                "现货腿没有杠杆或永续保证金模式".into(),
+            ));
+        }
         return Err(AdjustError::Refused("合约不属于当前 pair".into()));
     }
     if request.margin_mode != "cross" && request.margin_mode != "isolated" {
@@ -165,9 +170,12 @@ async fn market_for(
     adapter: &Adapter,
     request: &LeverageRequest<'_>,
 ) -> Result<hypersdk::hypercore::PerpMarket, AdjustError> {
-    let dex =
-        (!request.pair.descriptor.dex.is_empty()).then_some(request.pair.descriptor.dex.as_str());
-    let markets = adapter.perp_markets_for(dex).await?;
+    let leg = request
+        .pair
+        .descriptor
+        .perp_leg(request.coin)
+        .ok_or_else(|| AdjustError::Refused("目标不是当前 pair 的永续腿".into()))?;
+    let markets = adapter.perp_markets_for(leg.dex_name()).await?;
     let market = find_market(&markets, request.coin)?.clone();
     if market.delisted {
         return Err(AdjustError::Refused("目标市场已退市，拒绝调整杠杆".into()));
@@ -225,9 +233,9 @@ pub async fn prepare(
     let store = Store::new(request);
     let _guard = store.acquire()?;
     let market = market_for(adapter, request).await?;
-    let dex =
-        (!request.pair.descriptor.dex.is_empty()).then_some(request.pair.descriptor.dex.as_str());
-    let account = adapter.account_for(request.account, dex).await?;
+    let account = adapter
+        .pair_account(request.account, &request.pair.descriptor)
+        .await?;
     let current = adapter.leverage_for(request.account, request.coin).await?;
     let current_leverage = leverage_value(current.value)?;
     if current.leverage_type != "cross" && current.leverage_type != "isolated" {
@@ -321,9 +329,9 @@ pub async fn submit(
             "市场资产 ID 已变化，请重新确认".into(),
         ));
     }
-    let dex =
-        (!request.pair.descriptor.dex.is_empty()).then_some(request.pair.descriptor.dex.as_str());
-    let account = adapter.account_for(request.account, dex).await?;
+    let account = adapter
+        .pair_account(request.account, &request.pair.descriptor)
+        .await?;
     if positions(&account, request) != report.start_positions {
         return Err(AdjustError::Refused(
             "仓位在签名前后发生变化，请重新确认".into(),
@@ -358,7 +366,9 @@ pub async fn submit(
     }
     let verification: Result<_, AdjustError> = async {
         let actual = adapter.leverage_for(request.account, request.coin).await?;
-        let account = adapter.account_for(request.account, dex).await?;
+        let account = adapter
+            .pair_account(request.account, &request.pair.descriptor)
+            .await?;
         Ok((actual, positions(&account, request)))
     }
     .await;

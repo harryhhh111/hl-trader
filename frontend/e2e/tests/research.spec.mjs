@@ -4,7 +4,9 @@ import path from "node:path";
 
 const token = "a".repeat(64);
 const evidence = path.resolve("docs/migration/evidence");
+const previewEvidence = process.env.HL_APP_PREVIEW_EVIDENCE ?? path.resolve(".runtime/previews");
 fs.mkdirSync(evidence, { recursive: true });
+fs.mkdirSync(previewEvidence, { recursive: true });
 
 async function login(page) {
   await page.goto("/login");
@@ -28,10 +30,11 @@ test("公司研究列表紧凑展示，每家公司一个入口并支持搜索",
   await expect(page.getByRole("heading", { name: "Oracle", exact: true })).toBeVisible();
   await expect(page.getByText("ORCL", { exact: true })).toBeVisible();
   const companies = page.getByRole('list', { name: '公司研究列表' });
-  await expect(companies.getByRole('link')).toHaveCount(1);
-  await expect(companies.getByRole('listitem')).toHaveCount(1);
-  await expect(companies.getByRole('link')).toHaveAttribute('href', '/research/reports/orcl-main');
-  expect((await companies.getByRole('listitem').boundingBox()).height).toBeLessThanOrEqual(80);
+  const oracleEntry = companies.getByRole('link', { name: '阅读 Oracle 的公司研究', exact: true });
+  await expect(companies.getByRole('link')).toHaveCount(2);
+  await expect(companies.getByRole('listitem')).toHaveCount(2);
+  await expect(oracleEntry).toHaveAttribute('href', '/research/reports/orcl-main');
+  expect((await oracleEntry.boundingBox()).height).toBeLessThanOrEqual(80);
   await expect(page.getByText("甲骨文：OCI 与 RPO", { exact: true })).toHaveCount(0);
   await expect(page.getByText("更新 2026-11-17", { exact: true })).toHaveCount(1);
   await expect(page.getByText("草稿 · 尚未核验", { exact: true })).toBeVisible();
@@ -49,6 +52,57 @@ test("公司研究列表紧凑展示，每家公司一个入口并支持搜索",
   await expect(page.getByRole("heading", { name: "Oracle", exact: true })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= (visualViewport?.width ?? innerWidth) + 1)).toBe(true);
   await page.screenshot({ path: `${evidence}/${testInfo.project.name}-research.png`, fullPage: true });
+});
+
+test("AI 泡沫总览与软银模块展示结构化风险信息且适配窄屏", async ({ page, request }, testInfo) => {
+  const anonymous = await request.get('/api/v1/research/themes/ai-bubble');
+  expect(anonymous.status()).toBe(401);
+  await login(page);
+  await page.goto('/research');
+  await page.getByRole('link', { name: 'AI 泡沫', exact: true }).click();
+  await expect(page).toHaveURL(/\/ai-bubble$/);
+  await expect(page.getByRole('navigation', { name: '研究分类' })).toHaveCount(0);
+  await expect(page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: 'AI 泡沫', exact: true })).toHaveAttribute('aria-current', 'page');
+  await expect(page.getByRole('heading', { name: 'AI 泡沫', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '信用市场开始定价 AI 投融资风险', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '风险如何传导', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '当前关键观察', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '软银集团', exact: true })).toBeVisible();
+  await expect(page.getByText('501 基点', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText('15.9%', { exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: '完整专题', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: '新页面阅读', exact: true })).toHaveCount(0);
+  await expect(page.getByText('2.2993 万亿日元', { exact: true })).toHaveCount(0);
+  await page.getByText('研究口径、来源与局限', { exact: true }).click();
+  await expect(page.getByText('当前仅覆盖软银集团。', { exact: true }).first()).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= (visualViewport?.width ?? innerWidth) + 1)).toBe(true);
+  await page.screenshot({ path: `${previewEvidence}/${testInfo.project.name}-ai-bubble.png`, fullPage: true });
+
+  await page.getByRole('link', { name: '查看软银集团完整风险看板', exact: true }).click();
+  await expect(page).toHaveURL(/\/ai-bubble\/modules\/softbank-group$/);
+  await expect(page.getByRole('heading', { name: '软银集团｜AI 泡沫风险看板', exact: true })).toBeVisible();
+  await expect(page.getByText('监测时点实际可动用现金', { exact: true })).toBeVisible();
+  await expect(page.getByText('待补充', { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '信用风险观察', exact: true })).toBeVisible();
+  await expect(page.getByText('已付 OpenAI 投资款', { exact: true })).toBeVisible();
+  await page.getByText('来源与口径', { exact: true }).click();
+  await expect(page.getByRole('link', { name: '路透 11 月 25 日', exact: true })).toHaveAttribute('target', '_blank');
+  const missing = await page.request.get('/api/v1/research/themes/missing');
+  expect(missing.status()).toBe(404);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= (visualViewport?.width ?? innerWidth) + 1)).toBe(true);
+  await page.screenshot({ path: `${previewEvidence}/${testInfo.project.name}-ai-bubble-softbank.png`, fullPage: true });
+});
+
+test("软银模块进入完整风险报告后返回原专题位置", async ({ page }) => {
+  await login(page);
+  await page.goto('/ai-bubble/modules/softbank-group');
+  await page.getByRole('link', { name: /软银集团｜Arm并表与债务结构/ }).click();
+  await expect(page).toHaveURL(/\/research\/reports\/softbank-group-debt-structure.*#default-risk-triggers$/);
+  await expect(page.frameLocator('iframe').getByRole('heading', { name: '软银违约预警', exact: true })).toBeVisible();
+  await expect(page.getByText('软银公司研究', { exact: true })).toBeVisible();
+  await page.getByRole('link', { name: '返回软银风险看板', exact: true }).click();
+  await expect(page).toHaveURL(/\/ai-bubble\/modules\/softbank-group$/);
+  await expect(page.getByRole('heading', { name: '信用风险观察', exact: true })).toBeVisible();
 });
 
 test("阅读页展示报告信息、同公司切换和新页面阅读入口", async ({ page }) => {

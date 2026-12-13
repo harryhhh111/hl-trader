@@ -30,6 +30,19 @@ test("登录、pair 切换、降级块与刷新失败保留旧读数", async ({ 
   await page.screenshot({ path: `${evidence}/${testInfo.project.name}-hyperliquid.png`, fullPage: true });
 });
 
+test("基金总览合并 BTC 现货与永续并保留市场来源", async ({ page }) => {
+  await login(page);
+  const card = page.getByLabel("基金敞口");
+  await expect(card).toBeVisible();
+  await expect(card.getByText("-0.004", { exact: true })).toBeVisible();
+  await expect(card.getByText("-946.352 USD", { exact: true }).first()).toBeVisible();
+  await expect(card.getByText("2946.352 USD", { exact: true }).first()).toBeVisible();
+  await expect(card.getByText("BTC -0.024", { exact: true })).toBeVisible();
+  await expect(card.getByText("UBTC +0.02", { exact: true })).toBeVisible();
+  await expect(card.getByText("来源 hype-btc", { exact: true }).first()).toBeVisible();
+  await expect(card.getByText("来源 btc-mstr", { exact: true }).first()).toBeVisible();
+});
+
 test("账户添加与调仓表单按需弹窗展示", async ({ page }) => {
   await login(page);
   await page.goto("/hyperliquid/pairs/nbis-crwv");
@@ -56,6 +69,25 @@ test("账户添加与调仓表单按需弹窗展示", async ({ page }) => {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= (visualViewport?.width ?? innerWidth) + 1)).toBe(true);
   await adjustmentDialog.getByRole("button", { name: "关闭弹窗" }).click();
   await expect(adjustmentDialog).toHaveCount(0);
+});
+
+test("Spot–Perp Pair 展示现货隔离、余额与不适用风控", async ({ page }) => {
+  await login(page);
+  await page.goto("/hyperliquid/pairs/btc-mstr");
+  await expect(page.getByRole("heading", { name: "BTC / MSTR" })).toBeVisible();
+  await expect(page.getByText("UBTC/USDC 现货 + xyz:MSTR 永续", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("可用 0.018", { exact: true })).toBeVisible();
+  await expect(page.getByText("现货不适用资金费", { exact: true })).toBeVisible();
+  await expect(page.getByText("独立风控验收", { exact: false })).toBeVisible();
+  await expect(page.getByText("50200", { exact: true })).toBeVisible();
+  await expect(page.getByText("-4", { exact: true })).toBeVisible();
+  await expect(page.getByText("+6", { exact: true }).first()).toBeVisible();
+  await expect(page.getByLabel("整体止盈金额")).toHaveCount(0);
+  await expect(page.getByText("5000", { exact: true }).first()).toBeVisible();
+  await page.getByRole("button", { name: "调整仓位", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "调整两腿仓位", exact: true });
+  await expect(dialog.getByText("与其他 Pair 的 BTC 永续仓位分开", { exact: false })).toBeVisible();
+  await expect(dialog.getByText("不会自动从永续账户划转", { exact: false })).toBeVisible();
 });
 
 test("Pair 风险规则保存后展示触发提醒和人工平仓预览", async ({ page }) => {
@@ -148,6 +180,7 @@ test("阈值再平衡保存规则并仅打开候选腿的人工预览", async ({
   const dialog = page.getByRole("dialog", { name: "调整指定腿仓位", exact: true });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByLabel("基准目标名义", { exact: true })).toHaveValue("2000");
+  await expect(dialog.getByLabel("目标名义比例", { exact: true })).toHaveCount(0);
   await expect(dialog.getByText("本次仅调整 xyz:NBIS，另一腿保持不动。")).toBeVisible();
 });
 
@@ -304,6 +337,7 @@ test("更新日志可从主导航访问并展示功能记录", async ({ page }, 
   await page.getByRole("link", { name: "更新日志", exact: true }).click();
   await expect(page).toHaveURL(/\/changelog$/);
   await expect(page.getByRole("heading", { name: "更新日志", exact: true })).toBeVisible();
+  await expect(page.getByText("AI 泡沫专题与软银风险模块", { exact: true })).toBeVisible();
   await expect(page.getByText("调仓过程与结果更清晰", { exact: true })).toBeVisible();
   await expect(page.getByText("目标仓位调整与托管 API Wallet", { exact: true })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);

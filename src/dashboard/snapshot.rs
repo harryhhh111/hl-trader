@@ -3,7 +3,8 @@
 //! - 顶层 `schema_version: 2`；数值一律 DecimalString（String/Option<String>），
 //!   null 绝不补 0；分源时间如实记录，未尝试的来源 queried_at=null。
 //! - 同次快照共享已取得的源数据（clearinghouseState 同时服务 account/positions/funding；
-//!   market 同时服务 positions/funding/ratio），块间并发、单源 8s 期限。
+//!   market 同时服务 positions/funding/ratio）；Spot–Perp pair 分别读取现货余额/市场和
+//!   对应永续 DEX，块间并发、单源 8s 期限。
 //! - 全程只读：只发 /info 类请求，不装载签名器、不触碰 v1 PairStore。
 
 use std::collections::{BTreeMap, HashSet};
@@ -11,13 +12,14 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use hypersdk::Address;
-use hypersdk::hypercore::types::ClearinghouseState;
+use hypersdk::hypercore::SpotMarket;
+use hypersdk::hypercore::types::{ClearinghouseState, UserBalance};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use tokio::time::timeout;
 
 use super::client::InfoClient;
-use super::config::{DashboardPair, Network, PairDescriptor, UnlockAnchor};
+use super::config::{DashboardPair, LegKind, Network, PairDescriptor, PairLeg, UnlockAnchor};
 
 pub const SCHEMA_VERSION_V2: u32 = 2;
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -119,8 +121,10 @@ pub struct PositionsSources {
 #[derive(Debug, Serialize)]
 pub struct PositionItem {
     pub coin: String,
+    pub market_type: &'static str,
     pub side: &'static str,
     pub size: String,
+    pub available_size: Option<String>,
     pub entry_px: Option<String>,
     pub mark_px: Option<String>,
     pub notional: Option<String>,
@@ -384,6 +388,37 @@ fn parse_asset_ctx(value: &serde_json::Value, coin: &str) -> AssetCtx {
     }
 }
 
+fn parse_spot_asset_ctx(value: &serde_json::Value, api_coin: &str) -> AssetCtx {
+    let empty = AssetCtx {
+        funding: None,
+        mark_px: None,
+        oracle_px: None,
+        listing: MarketListing::Missing,
+    };
+    let Some(arr) = value.as_array().filter(|items| items.len() == 2) else {
+        return empty;
+    };
+    let Some(ctxs) = arr[1].as_array() else {
+        return empty;
+    };
+    let Some(ctx) = ctxs
+        .iter()
+        .find(|ctx| ctx.get("coin").and_then(|coin| coin.as_str()) == Some(api_coin))
+    else {
+        return empty;
+    };
+    let mark_px = ctx
+        .get("markPx")
+        .and_then(|value| value.as_str())
+        .and_then(|value| value.parse::<Decimal>().ok());
+    AssetCtx {
+        funding: None,
+        mark_px,
+        oracle_px: mark_px,
+        listing: MarketListing::Active,
+    }
+}
+
 // ---------- 资金费分页（原始毫秒 + 含网络/账户/coin/时间/源标识的去重键） ----------
 
 struct FundingHistory {
@@ -512,6 +547,9 @@ pub async fn collect_pair(
     now_ms: u64,
 ) -> PairSnapshot {
     let descriptor = &pair.descriptor;
+    if descriptor.has_spot() {
+        return collect_mixed_pair(client, pair, config_revision, now_ms).await;
+    }
     let generated_at = rfc3339_of(now_ms);
     let today = DateTime::<Utc>::from_timestamp_millis(now_ms as i64)
         .map(|d| d.date_naive())
@@ -638,6 +676,552 @@ pub async fn collect_pair(
             funding: funding_block,
             ratio: ratio_block,
             unlocks: unlocks_block,
+        },
+    }
+}
+
+fn mixed_source(parts: &[(bool, Option<String>)]) -> SourceQuery {
+    let at = parts.iter().filter_map(|(_, at)| at.clone()).max();
+    if parts.iter().all(|(ok, _)| *ok) {
+        SourceQuery::ok(at.unwrap_or_else(now_rfc3339))
+    } else {
+        SourceQuery::unavailable(at)
+    }
+}
+
+fn configured_spot_market(
+    markets: &Timed<Vec<SpotMarket>>,
+    leg: &PairLeg,
+) -> (Option<SpotMarket>, Vec<String>) {
+    let mut diagnostics = Vec::new();
+    if let Some(reason) = &markets.reason {
+        diagnostics.push(format!("现货市场查询失败（{reason}）"));
+    }
+    let market = markets.value.as_ref().and_then(|items| {
+        items
+            .iter()
+            .find(|market| {
+                market.base().name == leg.coin
+                    && market.quote().name == leg.quote.as_deref().unwrap_or("")
+            })
+            .cloned()
+    });
+    if markets.value.is_some() && market.is_none() {
+        diagnostics.push(format!(
+            "{}/{} 不在现货市场元数据中",
+            leg.coin,
+            leg.quote.as_deref().unwrap_or("")
+        ));
+    }
+    if let Some(market) = &market {
+        let actual = format!("{}", market.base().token_id).to_lowercase();
+        if Some(actual.as_str()) != leg.token_id.as_deref() {
+            diagnostics.push(format!("{} 的现货 token_id 与配置不一致", leg.coin));
+            return (None, diagnostics);
+        }
+    }
+    (market, diagnostics)
+}
+
+fn spot_cost_basis(
+    balance: &UserBalance,
+    mark_px: Option<Decimal>,
+) -> (Option<Decimal>, Option<Decimal>) {
+    if balance.total <= Decimal::ZERO || balance.entry_ntl <= Decimal::ZERO {
+        return (None, None);
+    }
+    let entry_px = balance.entry_ntl / balance.total;
+    let unrealized_pnl = mark_px
+        .filter(|price| *price > Decimal::ZERO)
+        .map(|price| balance.total * price - balance.entry_ntl);
+    (Some(entry_px), unrealized_pnl)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mixed_positions_block(
+    descriptor: &PairDescriptor,
+    spot_market: Option<&SpotMarket>,
+    spot_balances: &Timed<Vec<UserBalance>>,
+    spot_orders: &Timed<Vec<hypersdk::hypercore::types::BasicOrder>>,
+    spot_market_data: &Timed<serde_json::Value>,
+    perp_balances: &Timed<ClearinghouseState>,
+    perp_orders: &Timed<Vec<hypersdk::hypercore::types::BasicOrder>>,
+    perp_market: &Timed<serde_json::Value>,
+    market_diagnostics: Vec<String>,
+) -> PositionsBlock {
+    let configured = descriptor.resolved_legs();
+    let spot_index = if configured[0].kind == LegKind::Spot {
+        0
+    } else {
+        1
+    };
+    let perp_index = 1 - spot_index;
+    let spot_coin = &descriptor.coins[spot_index];
+    let perp_coin = &descriptor.coins[perp_index];
+    let mut diagnostics = market_diagnostics;
+    let positions_ok = spot_balances.value.is_some() && perp_balances.value.is_some();
+    let orders_ok = spot_orders.value.is_some() && perp_orders.value.is_some();
+    let spot_ctx = spot_market
+        .zip(spot_market_data.value.as_ref())
+        .map(|(market, value)| parse_spot_asset_ctx(value, &market.name));
+    let perp_ctx = perp_market
+        .value
+        .as_ref()
+        .map(|value| parse_asset_ctx(value, perp_coin));
+    let market_ok = spot_market.is_some()
+        && spot_ctx.is_some_and(|ctx| ctx.is_active())
+        && perp_ctx.is_some_and(|ctx| ctx.is_active());
+    let account_configured = spot_balances.at.is_some() || perp_balances.at.is_some();
+    if !account_configured {
+        diagnostics.push("账户未配置，仓位数据不可用".into());
+    }
+    for (name, reason) in [
+        ("现货余额", spot_balances.reason.as_ref()),
+        ("永续仓位", perp_balances.reason.as_ref()),
+        ("现货挂单", spot_orders.reason.as_ref()),
+        ("永续挂单", perp_orders.reason.as_ref()),
+        ("现货行情", spot_market_data.reason.as_ref()),
+        ("永续行情", perp_market.reason.as_ref()),
+    ] {
+        if let Some(reason) = reason {
+            diagnostics.push(format!("{name}查询失败（{reason}）"));
+        }
+    }
+
+    let spot_balance = spot_balances
+        .value
+        .as_ref()
+        .and_then(|balances| balances.iter().find(|balance| balance.coin == *spot_coin));
+    let spot_size = spot_balance
+        .map(|balance| balance.total)
+        .unwrap_or(Decimal::ZERO);
+    let perp_position = perp_balances.value.as_ref().and_then(|state| {
+        state
+            .asset_positions
+            .iter()
+            .map(|item| &item.position)
+            .find(|position| position.coin == *perp_coin && !position.szi.is_zero())
+    });
+    let mut rows = Vec::new();
+    let mut notionals = [None, None];
+    let mut spot_unrealized_pnl = None;
+    if positions_ok {
+        if spot_size != Decimal::ZERO {
+            let available = spot_balance.map(|balance| balance.total - balance.hold);
+            let mark = spot_ctx
+                .and_then(|ctx| ctx.mark_px)
+                .filter(|price| *price > Decimal::ZERO);
+            notionals[spot_index] = mark.map(|price| spot_size * price);
+            let (entry_px, unrealized_pnl) = spot_balance
+                .map(|balance| spot_cost_basis(balance, mark))
+                .unwrap_or((None, None));
+            spot_unrealized_pnl = unrealized_pnl;
+            rows.push((
+                spot_index,
+                PositionItem {
+                    coin: spot_coin.clone(),
+                    market_type: "spot",
+                    side: "long",
+                    size: spot_size.to_string(),
+                    available_size: available.map(|value| value.to_string()),
+                    entry_px: entry_px.map(|value| value.to_string()),
+                    mark_px: mark.map(|value| value.to_string()),
+                    notional: mark.map(|value| (spot_size * value).round_dp(2).to_string()),
+                    unrealized_pnl: unrealized_pnl.map(|value| value.to_string()),
+                    margin_mode: None,
+                    leverage: None,
+                    max_leverage: None,
+                    margin_used: None,
+                    liquidation_px: None,
+                },
+            ));
+            if available.is_some_and(|value| value < Decimal::ZERO) {
+                diagnostics.push(format!("{spot_coin} 现货冻结数量大于总余额，可用数量非法"));
+            }
+            if entry_px.is_none() {
+                diagnostics.push(format!(
+                    "{spot_coin} 的 entryNtl 缺失或非法，现货成本与未实现盈亏不可用"
+                ));
+            } else if unrealized_pnl.is_none() {
+                diagnostics.push(format!(
+                    "{spot_coin} 标记价格不可用，现货未实现盈亏无法计算"
+                ));
+            }
+        }
+        if let Some(position) = perp_position {
+            let mark = perp_ctx
+                .and_then(|ctx| ctx.mark_px)
+                .filter(|price| *price > Decimal::ZERO);
+            let size = position.szi.abs();
+            notionals[perp_index] = mark.map(|price| size * price);
+            rows.push((
+                perp_index,
+                PositionItem {
+                    coin: perp_coin.clone(),
+                    market_type: "perp",
+                    side: position.side(),
+                    size: size.to_string(),
+                    available_size: None,
+                    entry_px: position.entry_px.map(|value| value.to_string()),
+                    mark_px: mark.map(|value| value.to_string()),
+                    notional: mark.map(|value| (size * value).round_dp(2).to_string()),
+                    unrealized_pnl: Some(position.unrealized_pnl.to_string()),
+                    margin_mode: Some(match position.leverage.leverage_type {
+                        hypersdk::hypercore::types::LeverageType::Cross => "cross",
+                        hypersdk::hypercore::types::LeverageType::Isolated => "isolated",
+                    }),
+                    leverage: Some(position.leverage.value),
+                    max_leverage: Some(position.max_leverage),
+                    margin_used: Some(position.margin_used.to_string()),
+                    liquidation_px: position.liquidation_px.map(|value| value.to_string()),
+                },
+            ));
+        }
+    }
+    rows.sort_by_key(|(index, _)| *index);
+    let items = positions_ok.then(|| rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>());
+    let position_state = if !positions_ok {
+        "unknown"
+    } else {
+        match (spot_size != Decimal::ZERO, perp_position.is_some()) {
+            (false, false) => "flat",
+            (true, false) | (false, true) => "single_leg",
+            (true, true) => "opposite",
+        }
+    };
+    let unrealized_pnl =
+        if !positions_ok || (spot_size != Decimal::ZERO && spot_unrealized_pnl.is_none()) {
+            None
+        } else {
+            Some(
+                (spot_unrealized_pnl.unwrap_or(Decimal::ZERO)
+                    + perp_position
+                        .map(|position| position.unrealized_pnl)
+                        .unwrap_or(Decimal::ZERO))
+                .to_string(),
+            )
+        };
+    let (notional_ratio, ratio_drift_pct) = match (notionals[0], notionals[1]) {
+        (Some(first), Some(second)) if first > Decimal::ZERO && second > Decimal::ZERO => {
+            let weighted = [
+                first / descriptor.target_leg_weights[0],
+                second / descriptor.target_leg_weights[1],
+            ];
+            (
+                Some((first / second).round_dp(4).to_string()),
+                Some(
+                    ((weighted[0] - weighted[1]).abs()
+                        / ((weighted[0] + weighted[1]) / Decimal::TWO)
+                        * Decimal::ONE_HUNDRED)
+                        .round_dp(2)
+                        .to_string(),
+                ),
+            )
+        }
+        _ => (None, None),
+    };
+    let open_orders = if orders_ok {
+        let count = spot_orders
+            .value
+            .as_ref()
+            .map(|orders| {
+                orders
+                    .iter()
+                    .filter(|order| {
+                        spot_market.is_some_and(|market| {
+                            market.name == order.coin
+                                || market.symbol() == order.coin
+                                || market.base().name == order.coin
+                        })
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        Some(
+            (count
+                + perp_orders
+                    .value
+                    .as_ref()
+                    .map(|orders| {
+                        orders
+                            .iter()
+                            .filter(|order| order.coin == *perp_coin)
+                            .count()
+                    })
+                    .unwrap_or(0)) as u64,
+        )
+    } else {
+        None
+    };
+    let positions_source = mixed_source(&[
+        (spot_balances.value.is_some(), spot_balances.at.clone()),
+        (perp_balances.value.is_some(), perp_balances.at.clone()),
+    ]);
+    let orders_source = mixed_source(&[
+        (spot_orders.value.is_some(), spot_orders.at.clone()),
+        (perp_orders.value.is_some(), perp_orders.at.clone()),
+    ]);
+    let market_source = mixed_source(&[
+        (
+            spot_market.is_some() && spot_ctx.is_some(),
+            spot_market_data.at.clone(),
+        ),
+        (perp_ctx.is_some(), perp_market.at.clone()),
+    ]);
+    let status = if !account_configured {
+        BlockStatus::Unavailable
+    } else {
+        block_status(&[positions_ok, orders_ok, market_ok], &diagnostics)
+    };
+    PositionsBlock {
+        status,
+        queried_at: now_rfc3339(),
+        source_queries: PositionsSources {
+            positions: positions_source,
+            orders: orders_source,
+            market: market_source,
+        },
+        items,
+        position_state,
+        unrealized_pnl,
+        notional_ratio,
+        ratio_drift_pct,
+        open_orders,
+        diagnostics,
+    }
+}
+
+async fn collect_mixed_pair(
+    client: &InfoClient,
+    pair: &DashboardPair,
+    config_revision: &str,
+    now_ms: u64,
+) -> PairSnapshot {
+    let descriptor = &pair.descriptor;
+    let configured = descriptor.resolved_legs();
+    let spot_index = if configured[0].kind == LegKind::Spot {
+        0
+    } else {
+        1
+    };
+    let perp_index = 1 - spot_index;
+    let perp_dex = configured[perp_index].dex_name();
+    let account = descriptor
+        .account_address
+        .as_deref()
+        .and_then(|value| value.parse::<Address>().ok());
+    let spot_markets = timed(client.spot_markets(), |error: &String| error.clone()).await;
+    let (spot_market, market_diagnostics) =
+        configured_spot_market(&spot_markets, &configured[spot_index]);
+    let generated_at = rfc3339_of(now_ms);
+    let today = DateTime::<Utc>::from_timestamp_millis(now_ms as i64)
+        .map(|value| value.date_naive())
+        .unwrap_or_else(|| Utc::now().date_naive());
+    let window_end_ms = now_ms;
+    let window_start_ms = now_ms.saturating_sub(48 * HOUR_MS);
+    let spot_api_coin = spot_market.as_ref().map(|market| market.name.clone());
+    let (
+        mode,
+        spot_balances,
+        spot_orders,
+        perp_balances,
+        perp_orders,
+        spot_market_data,
+        perp_market,
+        funding_history,
+        candles_first,
+        candles_second,
+    ) = tokio::join!(
+        async {
+            match account {
+                Some(user) => {
+                    timed(client.abstraction_mode(user, perp_dex), |error: &String| {
+                        error.clone()
+                    })
+                    .await
+                }
+                None => Timed::not_attempted(),
+            }
+        },
+        async {
+            match account {
+                Some(user) => {
+                    timed(client.spot_balances(user), |error: &String| error.clone()).await
+                }
+                None => Timed::not_attempted(),
+            }
+        },
+        async {
+            match account {
+                Some(user) => {
+                    timed(client.open_orders(user, None), |error: &String| {
+                        error.clone()
+                    })
+                    .await
+                }
+                None => Timed::not_attempted(),
+            }
+        },
+        async {
+            match account {
+                Some(user) => {
+                    timed(
+                        client.clearinghouse_state(user, perp_dex),
+                        |error: &String| error.clone(),
+                    )
+                    .await
+                }
+                None => Timed::not_attempted(),
+            }
+        },
+        async {
+            match account {
+                Some(user) => {
+                    timed(client.open_orders(user, perp_dex), |error: &String| {
+                        error.clone()
+                    })
+                    .await
+                }
+                None => Timed::not_attempted(),
+            }
+        },
+        timed(client.spot_meta_and_asset_ctxs(), |error: &String| error
+            .clone()),
+        timed(client.meta_and_asset_ctxs(perp_dex), |error: &String| error
+            .clone()),
+        async {
+            match account {
+                Some(user) => {
+                    let history = paginate_funding(
+                        client,
+                        user,
+                        descriptor.account_address.as_deref().unwrap_or(""),
+                        descriptor.network,
+                        window_start_ms,
+                        window_end_ms,
+                    )
+                    .await;
+                    let complete = history.complete;
+                    Timed {
+                        value: Some(history),
+                        reason: history_error(&complete),
+                        at: Some(now_rfc3339()),
+                    }
+                }
+                None => Timed::not_attempted(),
+            }
+        },
+        async {
+            match (&spot_api_coin, spot_index) {
+                (Some(coin), 0) => {
+                    timed(
+                        client.daily_closes(coin, CANDLE_LOOKBACK_DAYS),
+                        |error: &String| error.clone(),
+                    )
+                    .await
+                }
+                (_, 0) => Timed::not_attempted(),
+                _ => {
+                    timed(
+                        client.daily_closes(&descriptor.coins[0], CANDLE_LOOKBACK_DAYS),
+                        |error: &String| error.clone(),
+                    )
+                    .await
+                }
+            }
+        },
+        async {
+            match (&spot_api_coin, spot_index) {
+                (Some(coin), 1) => {
+                    timed(
+                        client.daily_closes(coin, CANDLE_LOOKBACK_DAYS),
+                        |error: &String| error.clone(),
+                    )
+                    .await
+                }
+                (_, 1) => Timed::not_attempted(),
+                _ => {
+                    timed(
+                        client.daily_closes(&descriptor.coins[1], CANDLE_LOOKBACK_DAYS),
+                        |error: &String| error.clone(),
+                    )
+                    .await
+                }
+            }
+        },
+    );
+    let portfolio = match (account, mode.value.as_deref()) {
+        (Some(user), Some("unifiedAccount") | Some("portfolioMargin")) => {
+            timed(client.account_equity(user), |error: &String| error.clone()).await
+        }
+        _ => Timed::not_attempted(),
+    };
+    let account_block = build_account_block(&mode, &perp_balances, &portfolio);
+    let positions_block = build_mixed_positions_block(
+        descriptor,
+        spot_market.as_ref(),
+        &spot_balances,
+        &spot_orders,
+        &spot_market_data,
+        &perp_balances,
+        &perp_orders,
+        &perp_market,
+        market_diagnostics,
+    );
+    let funding_block = build_funding_block(
+        descriptor,
+        &perp_balances,
+        &perp_market,
+        &funding_history,
+        window_start_ms,
+        window_end_ms,
+    );
+    let spot_ctx = spot_market
+        .as_ref()
+        .zip(spot_market_data.value.as_ref())
+        .map(|(market, value)| parse_spot_asset_ctx(value, &market.name));
+    let perp_ctx = perp_market
+        .value
+        .as_ref()
+        .map(|value| parse_asset_ctx(value, &descriptor.coins[perp_index]));
+    let contexts = spot_ctx.zip(perp_ctx).map(|(spot, perp)| {
+        if spot_index == 0 {
+            [spot, perp]
+        } else {
+            [perp, spot]
+        }
+    });
+    let ratio_market = Timed {
+        value: contexts.as_ref().map(|_| serde_json::Value::Null),
+        reason: None,
+        at: [spot_market_data.at.clone(), perp_market.at.clone()]
+            .into_iter()
+            .flatten()
+            .max(),
+    };
+    let ratio_block = build_ratio_block(
+        descriptor,
+        &ratio_market,
+        &contexts,
+        &candles_first,
+        &candles_second,
+        now_ms,
+        today,
+    );
+    PairSnapshot {
+        schema_version: SCHEMA_VERSION_V2,
+        config_revision: config_revision.into(),
+        queried_at: generated_at,
+        pair: descriptor.clone(),
+        blocks: Blocks {
+            account: account_block,
+            positions: positions_block,
+            funding: funding_block,
+            ratio: ratio_block,
+            unlocks: pair
+                .unlock_anchors
+                .as_ref()
+                .map(|anchors| build_unlocks_block(anchors, today, rfc3339_of(now_ms))),
         },
     }
 }
@@ -796,8 +1380,10 @@ fn build_positions_block(
                     notionals.push(mark.map(|m| size * m));
                     rows.push(PositionItem {
                         coin: coin.clone(),
+                        market_type: "perp",
                         side: p.side(),
                         size: size.to_string(),
+                        available_size: None,
                         entry_px: p.entry_px.map(|x| x.to_string()),
                         mark_px: mark.map(|m| m.to_string()),
                         notional: mark.map(|m| (size * m).round_dp(2).to_string()),
@@ -923,7 +1509,13 @@ fn build_funding_block(
 
     let mut hourly_rates = BTreeMap::new();
     let mut annualized_pct = BTreeMap::new();
+    let configured_legs = descriptor.resolved_legs();
     for (i, coin) in descriptor.coins.iter().enumerate() {
+        if configured_legs[i].kind == LegKind::Spot {
+            hourly_rates.insert(coin.clone(), None);
+            annualized_pct.insert(coin.clone(), None);
+            continue;
+        }
         let rate = ctx.filter(|c| c[i].is_active()).and_then(|c| c[i].funding);
         if let Some(contexts) = ctx {
             match contexts[i].listing {
@@ -962,8 +1554,16 @@ fn build_funding_block(
                     .map(|p| p.szi)
                     .unwrap_or(Decimal::ZERO)
             };
-            let s0 = signed(&descriptor.coins[0]);
-            let s1 = signed(&descriptor.coins[1]);
+            let s0 = if configured_legs[0].kind == LegKind::Spot {
+                Decimal::ZERO
+            } else {
+                signed(&descriptor.coins[0])
+            };
+            let s1 = if configured_legs[1].kind == LegKind::Spot {
+                Decimal::ZERO
+            } else {
+                signed(&descriptor.coins[1])
+            };
             if s0.is_zero() && s1.is_zero() {
                 None // 空仓：估算不适用（无诊断）
             } else {
@@ -1347,6 +1947,7 @@ mod tests {
                 network: Network::Mainnet,
                 dex: dex.to_string(),
                 coins: [coins[0].to_string(), coins[1].to_string()],
+                legs: None,
                 account_address: account.map(|a| a.to_string()),
                 target_leg_weights: super::super::config::default_target_leg_weights(),
                 unlocks_enabled: false,
@@ -2476,6 +3077,50 @@ mod tests {
         assert_eq!(block.annualized_pct["xyz:NBIS"], None);
         assert!(block.daily_estimate.is_none());
         assert!(block.diagnostics.iter().any(|d| d.contains("缺失或非法")));
+    }
+
+    #[test]
+    fn spot_cost_basis_uses_entry_notional_and_net_balance() {
+        let balance = UserBalance {
+            coin: "UBTC".into(),
+            token: Some(197),
+            hold: Decimal::ZERO,
+            total: "0.010482657".parse().unwrap(),
+            entry_ntl: "499.9334".parse().unwrap(),
+        };
+        let expected_entry = balance.entry_ntl / balance.total;
+        let (entry, pnl) = spot_cost_basis(&balance, Some("47600".parse().unwrap()));
+        assert_eq!(entry, Some(expected_entry));
+        assert_eq!(pnl, Some("-0.9589268".parse().unwrap()));
+        let (entry, pnl) = spot_cost_basis(&balance, None);
+        assert_eq!(entry, Some(expected_entry));
+        assert_eq!(pnl, None);
+        let unknown = UserBalance {
+            entry_ntl: Decimal::ZERO,
+            ..balance
+        };
+        assert_eq!(
+            spot_cost_basis(&unknown, Some("47600".parse().unwrap())),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn spot_context_matches_api_coin_instead_of_array_position() {
+        let value = serde_json::json!([
+            {"universe": []},
+            [
+                {"coin":"@140","markPx":"1"},
+                {"coin":"@142","markPx":"50000"}
+            ]
+        ]);
+        let context = parse_spot_asset_ctx(&value, "@142");
+        assert!(context.is_active());
+        assert_eq!(context.mark_px, Some(Decimal::new(50000, 0)));
+        assert_eq!(
+            parse_spot_asset_ctx(&value, "@999").listing,
+            MarketListing::Missing
+        );
     }
 
     #[test]

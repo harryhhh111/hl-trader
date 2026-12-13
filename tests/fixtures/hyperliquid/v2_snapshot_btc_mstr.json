@@ -1,0 +1,128 @@
+{
+  "schema_version": 2,
+  "config_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+  "queried_at": "2026-12-07T09:45:37Z",
+  "pair": {
+    "id": "btc-mstr",
+    "label": "BTC / MSTR",
+    "network": "mainnet",
+    "dex": "",
+    "coins": ["UBTC", "xyz:MSTR"],
+    "legs": [
+      {
+        "kind": "spot",
+        "dex": "",
+        "coin": "UBTC",
+        "quote": "USDC",
+        "token_id": "0x8f254b963e8468305d409b33aa137c67"
+      },
+      {
+        "kind": "perp",
+        "dex": "xyz",
+        "coin": "xyz:MSTR"
+      }
+    ],
+    "account_address": "0x0000000000000000000000000000000000000044",
+    "target_leg_weights": ["1", "1"],
+    "unlocks_enabled": false
+  },
+  "blocks": {
+    "account": {
+      "status": "ok",
+      "queried_at": "2026-12-07T09:45:37Z",
+      "source_queries": {
+        "mode": {"status": "ok", "queried_at": "2026-12-07T09:45:37Z"},
+        "balances": {"status": "ok", "queried_at": "2026-12-07T09:45:37Z"},
+        "portfolio": {"status": "ok", "queried_at": "2026-12-07T09:45:37Z"}
+      },
+      "account_mode": "unifiedAccount",
+      "equity": "1234.56789",
+      "equity_scope": "account",
+      "diagnostics": []
+    },
+    "positions": {
+      "status": "ok",
+      "queried_at": "2026-12-07T09:45:37Z",
+      "source_queries": {
+        "positions": {"status": "ok", "queried_at": "2026-12-07T09:45:37Z"},
+        "orders": {"status": "ok", "queried_at": "2026-12-07T09:45:37Z"},
+        "market": {"status": "ok", "queried_at": "2026-12-07T09:45:37Z"}
+      },
+      "items": [
+        {
+          "coin": "UBTC",
+          "market_type": "spot",
+          "side": "long",
+          "size": "0.02",
+          "available_size": "0.018",
+          "entry_px": "50200",
+          "mark_px": "50000",
+          "notional": "1000.00",
+          "unrealized_pnl": "-4",
+          "margin_mode": null,
+          "leverage": null,
+          "max_leverage": null,
+          "margin_used": null,
+          "liquidation_px": null
+        },
+        {
+          "coin": "xyz:MSTR",
+          "market_type": "perp",
+          "side": "short",
+          "size": "10",
+          "available_size": null,
+          "entry_px": "101",
+          "mark_px": "100",
+          "notional": "1000.00",
+          "unrealized_pnl": "10",
+          "margin_mode": "isolated",
+          "leverage": 3,
+          "max_leverage": 10,
+          "margin_used": "333.33",
+          "liquidation_px": "200"
+        }
+      ],
+      "position_state": "opposite",
+      "unrealized_pnl": "6",
+      "notional_ratio": "1.0000",
+      "ratio_drift_pct": "0.00",
+      "open_orders": 0,
+      "diagnostics": []
+    },
+    "funding": {
+      "status": "ok",
+      "queried_at": "2026-12-07T09:45:37Z",
+      "source_queries": {
+        "positions": {"status": "ok", "queried_at": "2026-12-07T09:45:37Z"},
+        "market": {"status": "ok", "queried_at": "2026-12-07T09:45:37Z"},
+        "user_funding": {"status": "ok", "queried_at": "2026-12-07T09:45:37Z"}
+      },
+      "hourly_rates": {"UBTC": null, "xyz:MSTR": "0.00001"},
+      "annualized_pct": {"UBTC": null, "xyz:MSTR": "8.76"},
+      "daily_estimate": {"direction": "pay", "amount": "0.24"},
+      "window_start": "2026-12-05T09:45:37Z",
+      "window_end": "2026-12-07T09:45:37Z",
+      "window_complete": true,
+      "actual_48h_net": "0",
+      "recent_payments": [],
+      "diagnostics": []
+    },
+    "ratio": {
+      "status": "ok",
+      "queried_at": "2026-12-07T09:45:37Z",
+      "source_queries": {
+        "market": {"status": "ok", "queried_at": "2026-12-07T09:45:37Z"},
+        "candles_first": {"status": "ok", "queried_at": "2026-12-07T09:45:37Z"},
+        "candles_second": {"status": "ok", "queried_at": "2026-12-07T09:45:37Z"}
+      },
+      "live": "500",
+      "latest_close": "500",
+      "as_of_date": "2026-12-06",
+      "ma30": "490",
+      "vs_ma30_pct": "2.04",
+      "points": [],
+      "diagnostics": []
+    },
+    "unlocks": null
+  }
+}

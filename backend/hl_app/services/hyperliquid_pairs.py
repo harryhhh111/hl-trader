@@ -23,13 +23,14 @@ SCHEMA_VERSION = 2
 MAX_ID_LEN = 64
 PAIR_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+TOKEN_ID_RE = re.compile(r"^0x[0-9a-fA-F]{32}$")
 ZERO_ADDRESS = "0x" + "0" * 40
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 TOP_KEYS = {"config_version", "pairs"}
-PAIR_KEYS = {"id", "label", "enabled", "network", "dex", "coins",
+PAIR_KEYS = {"id", "label", "enabled", "network", "dex", "coins", "legs",
              "account_address", "target_leg_weights", "unlock_anchors"}
-REQUIRED_PAIR_KEYS = PAIR_KEYS - {"target_leg_weights"}
+REQUIRED_PAIR_KEYS = PAIR_KEYS - {"target_leg_weights", "legs"}
 DEFAULT_TARGET_LEG_WEIGHTS = ("1", "1")
 NETWORKS = ("mainnet", "testnet")
 ANCHOR_KEYS = {"date_utc", "label", "source_url", "verified_utc"}
@@ -126,13 +127,50 @@ def _validate_pair(entry, seen_ids: set) -> tuple[dict, bool]:
         _fail("coins 必须是恰好两个非空字符串")
     if coins[0] == coins[1]:
         _fail("coins 两条腿必须不同")
-    for coin in coins:
-        if dex:
-            prefix = f"{dex}:"
-            if not coin.startswith(prefix) or ":" in coin[len(prefix):]:
-                _fail(f"coin {coin!r} 必须是 {prefix}<name> 形式")
-        elif ":" in coin:
-            _fail(f"原生 DEX 的 coin 不能含冒号: {coin!r}")
+    legs = entry.get("legs")
+    normalized_legs = None
+    if legs is not None:
+        if not isinstance(legs, list) or len(legs) != 2:
+            _fail("legs 必须是恰好两个条目")
+        normalized_legs = []
+        for index, leg in enumerate(legs):
+            if not isinstance(leg, dict) or set(leg) - {"kind", "dex", "coin", "quote", "token_id"}:
+                _fail("legs 条目含未知字段")
+            if not {"kind", "dex", "coin"} <= set(leg):
+                _fail("legs 条目缺少 kind/dex/coin")
+            if leg["kind"] not in {"spot", "perp"} or not isinstance(leg["dex"], str):
+                _fail("legs 条目 kind/dex 非法")
+            if leg["coin"] != coins[index]:
+                _fail("legs.coin 必须按 coins 顺序一致")
+            normalized = {"kind": leg["kind"], "dex": leg["dex"], "coin": leg["coin"]}
+            if leg["kind"] == "spot":
+                if (leg["dex"] or not isinstance(leg.get("quote"), str) or not leg["quote"].strip()
+                        or not isinstance(leg.get("token_id"), str)
+                        or not TOKEN_ID_RE.fullmatch(leg["token_id"])):
+                    _fail("现货腿要求 dex 为空、quote 非空且 token_id 为 16 字节 hex")
+                normalized.update(quote=leg["quote"], token_id=leg["token_id"].lower())
+            else:
+                if "quote" in leg or "token_id" in leg:
+                    _fail("永续腿不能包含 quote 或 token_id")
+                dex_name = leg["dex"]
+                coin = leg["coin"]
+                if dex_name:
+                    prefix = f"{dex_name}:"
+                    if not coin.startswith(prefix) or ":" in coin[len(prefix):]:
+                        _fail(f"coin {coin!r} 必须是 {prefix}<name> 形式")
+                elif ":" in coin:
+                    _fail("原生 DEX 的 coin 不能含冒号")
+            normalized_legs.append(normalized)
+        if sorted(leg["kind"] for leg in normalized_legs) != ["perp", "spot"]:
+            _fail("legs 必须恰好包含一个现货腿和一个永续腿")
+    else:
+        for coin in coins:
+            if dex:
+                prefix = f"{dex}:"
+                if not coin.startswith(prefix) or ":" in coin[len(prefix):]:
+                    _fail(f"coin {coin!r} 必须是 {prefix}<name> 形式")
+            elif ":" in coin:
+                _fail(f"原生 DEX 的 coin 不能含冒号: {coin!r}")
 
     address = entry["account_address"]
     if address is not None:
@@ -160,7 +198,60 @@ def _validate_pair(entry, seen_ids: set) -> tuple[dict, bool]:
             entry.get("target_leg_weights", list(DEFAULT_TARGET_LEG_WEIGHTS))),
         "unlocks_enabled": anchors is not None,
     }
+    if normalized_legs is not None:
+        descriptor["legs"] = normalized_legs
     return descriptor, entry["enabled"]
+
+
+def _resolved_legs(descriptor: dict) -> list[dict]:
+    return descriptor.get("legs") or [
+        {"kind": "perp", "dex": descriptor["dex"], "coin": coin}
+        for coin in descriptor["coins"]
+    ]
+
+
+def _position_market_key(descriptor: dict, leg: dict) -> tuple:
+    return (
+        descriptor["network"], leg["kind"], leg["dex"], leg["coin"],
+        leg.get("token_id") if leg["kind"] == "spot" else None,
+    )
+
+
+def _position_market_keys(descriptor: dict) -> set[tuple]:
+    return {_position_market_key(descriptor, leg) for leg in _resolved_legs(descriptor)}
+
+
+def _reject_fixed_shared_markets(validated: list[tuple[dict, bool]]) -> None:
+    seen: dict[tuple, str] = {}
+    for descriptor, enabled in validated:
+        account = descriptor["account_address"]
+        if not enabled or account is None:
+            continue
+        for key in _position_market_keys(descriptor):
+            identity = (account, *key)
+            previous = seen.get(identity)
+            if previous is not None:
+                _fail(
+                    f"同一账户的 {key[3]} 交易市场由 pair {previous}、{descriptor['id']} 共用；"
+                    "策略分账与组合调仓尚未启用"
+                )
+            seen[identity] = descriptor["id"]
+
+
+def shared_market_conflicts(descriptors: list[dict], pair_id: str, account: str) -> list[dict]:
+    selected = next(item for item in descriptors if item["id"] == pair_id)
+    selected_keys = _position_market_keys(selected)
+    conflicts = []
+    for other in descriptors:
+        if other["id"] == pair_id or other["account_address"] != account:
+            continue
+        shared = selected_keys & _position_market_keys(other)
+        if shared:
+            conflicts.append({
+                "pair_id": other["id"],
+                "coins": sorted({key[3] for key in shared}),
+            })
+    return sorted(conflicts, key=lambda item: item["pair_id"])
 
 
 def _validate(raw: bytes) -> list[tuple[dict, bool]]:
@@ -180,7 +271,9 @@ def _validate(raw: bytes) -> list[tuple[dict, bool]]:
     if not isinstance(data["pairs"], list):
         _fail("pairs 必须是数组")
     seen_ids: set = set()
-    return [_validate_pair(entry, seen_ids) for entry in data["pairs"]]
+    validated = [_validate_pair(entry, seen_ids) for entry in data["pairs"]]
+    _reject_fixed_shared_markets(validated)
+    return validated
 
 
 def _read_config() -> tuple[bytes, str]:
@@ -422,10 +515,14 @@ def _valid_block_wrapper(block, fallback_queried_at: str, name: str) -> bool:
 def _valid_position(item, coins: set) -> bool:
     if not isinstance(item, dict):
         return False
+    if item.get("market_type", "perp") not in {"spot", "perp"}:
+        return False
     coin = item.get("coin")
     if not isinstance(coin, str) or coin not in coins or item.get("side") not in SIDES:
         return False
     if not _non_negative_decimal(item.get("size")):
+        return False
+    if item.get("available_size") is not None and not _non_negative_decimal(item["available_size"]):
         return False
     for key in ("entry_px", "mark_px", "unrealized_pnl", "margin_used", "liquidation_px"):
         if item.get(key) is not None and not _decimal_string(item[key]):
@@ -571,6 +668,7 @@ def _validate_v2_snapshot(snapshot: dict, descriptor: dict, revision: str) -> di
             or pair.get("network") != descriptor["network"]
             or pair.get("dex") != descriptor["dex"]
             or pair.get("coins") != list(descriptor["coins"])
+            or pair.get("legs") != descriptor.get("legs")
             or str(pair.get("account_address") or "").lower() != expected_account
             or not _target_weights_match(
                 pair.get("target_leg_weights", list(DEFAULT_TARGET_LEG_WEIGHTS)),

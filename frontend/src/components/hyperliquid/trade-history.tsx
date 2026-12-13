@@ -91,7 +91,7 @@ export function TradeHistory({ pairId, accountAddress }: {
                   <tr key={leg.coin} className="border-t">
                     <td className="py-1.5 pr-4 font-medium">{leg.coin}</td>
                     <td className="pr-4">{leg.position_side === 'long' ? '多' : '空'}</td>
-                    <td className="pr-4">{leg.action === 'none' ? '无需交易' : `${leg.action === 'buy' ? '买入' : '卖出'}${leg.reduce_only ? '（只减仓）' : '（增仓）'}`}</td>
+                    <td className="pr-4">{leg.action === 'none' ? '无需交易' : `${leg.action === 'buy' ? '买入' : '卖出'}${(leg.reduces_position ?? leg.reduce_only) ? '（只减仓）' : '（增仓）'}`}</td>
                     <td className="pr-4 font-mono">{leg.order_qty}</td>
                     <td className="pr-4 font-mono">{leg.action === 'none' ? '—' : leg.protect_px}</td>
                     <td className="pr-4 font-mono">{leg.action === 'none' ? '—' : leg.confirmed_qty}</td>

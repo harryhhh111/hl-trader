@@ -27,6 +27,9 @@ import { ApiError } from '@/lib/api/client';
 import type { HlPairSnapshot, HlPairDescriptor, HlRatioPoint, HlV2Position } from '@/lib/types/hyperliquid';
 
 const errorText = (error: unknown) => error instanceof ApiError ? error.detail || error.message : error instanceof Error ? error.message : '请求失败';
+const marketLabel = (descriptor?: HlPairDescriptor) => descriptor?.legs
+  ? descriptor.legs.map((leg) => leg.kind === 'spot' ? `${leg.coin}/${leg.quote} 现货` : `${leg.coin} 永续`).join(' + ')
+  : `${dexLabel(descriptor?.dex ?? '')}永续`;
 
 function BlockFrame({ title, block, hint, action, children }: {
   title: string;
@@ -119,6 +122,8 @@ function MarginCell({ position, descriptor, configRevision }: {
 function DetailBody({ snapshot, configRevision }: { snapshot: HlPairSnapshot; configRevision: string }) {
   const { account, positions, funding, ratio, unlocks } = snapshot.blocks;
   const descriptor = snapshot.pair;
+  const mixedSpotPerp = descriptor.legs?.some((leg) => leg.kind === 'spot') ?? false;
+  const perpDex = descriptor.legs?.find((leg) => leg.kind === 'perp')?.dex ?? descriptor.dex;
   const [first, second] = descriptor.coins;
 
   return (
@@ -129,7 +134,7 @@ function DetailBody({ snapshot, configRevision }: { snapshot: HlPairSnapshot; co
             <span>方向 <span className="font-medium">{positionLegsLabel(descriptor.coins, positions.items, positions.position_state)}</span>
               {positions.position_state === 'same_direction' && <span className="ml-1 text-xs text-amber-600">（同向持仓，非对冲）</span>}
             </span>
-            <span>两腿盈亏合计 <span className="font-mono">{signed(positions.unrealized_pnl)}</span></span>
+            <span>{mixedSpotPerp ? '已记账未实现盈亏' : '两腿盈亏合计'} <span className="font-mono">{signed(positions.unrealized_pnl)}</span></span>
             <span>名义比 <span className="font-mono">{dash(positions.notional_ratio)}</span></span>
             <span>目标名义比 <span className="font-mono">{first}:{second} = {descriptor.target_leg_weights[0]}:{descriptor.target_leg_weights[1]}</span></span>
             <span>比例差异 <span className="font-mono">{pctFromNumber(positions.ratio_drift_pct)}</span></span>
@@ -138,12 +143,14 @@ function DetailBody({ snapshot, configRevision }: { snapshot: HlPairSnapshot; co
               {ratio.vs_ma30_pct != null && <span>（{signed(ratio.vs_ma30_pct)}%）</span>}
             </span>
             <span>权益 <span className="font-mono">{dash(account.equity)}</span>
-              {account.equity_scope === 'perp_dex' && <span className="text-xs text-muted-foreground">（{dexLabel(descriptor.dex)}永续市场权益）</span>}
+              {account.equity_scope === 'perp_dex' && <span className="text-xs text-muted-foreground">（{dexLabel(perpDex)}永续市场权益）</span>}
               {account.equity_scope === 'account' && <span className="text-xs text-muted-foreground">（账户总权益）</span>}
             </span>
             <span>挂单数 <span className="font-mono">{positions.open_orders ?? '—'}</span></span>
           </div>
-          <p className="mt-2 text-xs text-muted-foreground">盈亏仅为该地址指定两腿的当前未实现盈亏，不是独立策略累计收益。</p>
+          <p className="mt-2 text-xs text-muted-foreground">{mixedSpotPerp
+            ? '现货成本与未实现盈亏按官方 entryNtl 和当前标记价计算；不含历史已实现盈亏、资金费和其他手续费。'
+            : '盈亏仅为该地址指定两腿的当前未实现盈亏，不是独立策略累计收益。'}</p>
         </CardContent>
       </Card>
 
@@ -165,14 +172,14 @@ function DetailBody({ snapshot, configRevision }: { snapshot: HlPairSnapshot; co
                   </tr></thead>
                   <tbody>{positions.items.map((p, i) => (
                     <tr key={i} className="border-t">
-                      <td className="py-1.5 pr-4 font-medium">{p.coin}</td>
+                      <td className="py-1.5 pr-4 font-medium">{p.coin}{p.market_type === 'spot' && <Badge variant="secondary" className="ml-2">现货</Badge>}</td>
                       <td className="pr-4">{p.side === 'long' ? '多' : '空'}</td>
-                      <td className="pr-4 font-mono">{p.size}</td>
+                      <td className="pr-4 font-mono">{p.size}{p.available_size != null && <span className="block text-xs text-muted-foreground">可用 {p.available_size}</span>}</td>
                       <td className="pr-4 font-mono">{dash(p.entry_px)}</td>
                       <td className="pr-4 font-mono">{dash(p.mark_px)}</td>
                       <td className="pr-4 font-mono">{p.notional == null ? '—' : `${p.notional} USD`}</td>
-                      <td className={`pr-4 font-mono ${Number(p.unrealized_pnl) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{signed(p.unrealized_pnl)}</td>
-                      <td className="pr-4">{p.margin_mode ?? '—'}</td>
+                      <td className={`pr-4 font-mono ${p.unrealized_pnl == null ? 'text-muted-foreground' : Number(p.unrealized_pnl) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{signed(p.unrealized_pnl)}</td>
+                      <td className="pr-4">{p.market_type === 'spot' ? 'spot' : p.margin_mode ?? '—'}</td>
                       <td className="pr-4 font-mono">{p.leverage == null ? '—' : `${p.leverage}x`} / {p.max_leverage == null ? '—' : `${p.max_leverage}x`}</td>
                       <MarginCell position={p} descriptor={descriptor} configRevision={configRevision} />
                       <td className="pr-4 font-mono">{dash(p.liquidation_px)}</td>
@@ -183,7 +190,9 @@ function DetailBody({ snapshot, configRevision }: { snapshot: HlPairSnapshot; co
             )}
       </BlockFrame>
 
-      <PairRiskControls descriptor={descriptor} configRevision={configRevision} />
+      {mixedSpotPerp ? <Card><CardHeader className="pb-3"><CardTitle className="text-base">止盈止损</CardTitle>
+        <CardDescription>Spot–Perp 的现货成本与盈亏展示尚未完成独立风控验收，本期不开放基于该合计的 Pair 止盈止损；手动调仓与阈值再平衡仍可使用。</CardDescription>
+      </CardHeader></Card> : <PairRiskControls descriptor={descriptor} configRevision={configRevision} />}
       <RebalanceControls descriptor={descriptor} configRevision={configRevision} />
       <PairOrderPreflight descriptor={descriptor} configRevision={configRevision} />
 
@@ -194,11 +203,13 @@ function DetailBody({ snapshot, configRevision }: { snapshot: HlPairSnapshot; co
 
       <BlockFrame title="资金费" block={funding} hint="市场费率、日收付估算与实际收付分开标注。">
         <div className="space-y-1">
-          {[first, second].map((coin) => (
+          {[first, second].map((coin, index) => (
             <div key={coin} className="flex gap-6">
               <span className="w-24 font-medium">{coin}</span>
-              <span className="font-mono">{pctFromFraction(funding.hourly_rates?.[coin] ?? null)}/h</span>
-              <span className="text-muted-foreground">年化 <span className="font-mono">{pctFromNumber(funding.annualized_pct?.[coin])}</span></span>
+              {descriptor.legs?.[index].kind === 'spot' ? <span className="text-muted-foreground">现货不适用资金费</span> : <>
+                <span className="font-mono">{pctFromFraction(funding.hourly_rates?.[coin] ?? null)}/h</span>
+                <span className="text-muted-foreground">年化 <span className="font-mono">{pctFromNumber(funding.annualized_pct?.[coin])}</span></span>
+              </>}
             </div>
           ))}
         </div>
@@ -279,7 +290,7 @@ export function HyperliquidPairPage() {
   return (
     <div className="space-y-4">
       <PageHeader icon={Flame} title={descriptor?.label ?? pairId}
-        description={`${NETWORK_LABEL[descriptor?.network ?? ''] ?? ''} · ${dexLabel(descriptor?.dex ?? '')} · 只读快照`}>
+        description={`${NETWORK_LABEL[descriptor?.network ?? ''] ?? ''} · ${marketLabel(descriptor)} · 只读快照`}>
         <div className="flex items-center gap-2">
           <select aria-label="切换 pair" className="border rounded-md bg-background px-2 py-1.5 text-sm"
             value={pairId} onChange={(e) => navigate(`/hyperliquid/pairs/${e.target.value}`)}>
@@ -306,7 +317,7 @@ export function HyperliquidPairPage() {
         <>
           <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-sm text-muted-foreground">
             <Badge variant="secondary" className="bg-sky-500/10 text-sky-600">{NETWORK_LABEL[descriptor.network]}</Badge>
-            <span>市场 <span className="font-mono">{descriptor.dex === '' ? '原生' : descriptor.dex}</span></span>
+            <span>市场 <span className="font-mono">{marketLabel(descriptor)}</span></span>
             {descriptor.account_address == null
               ? <Badge variant="secondary" className="bg-amber-500/10 text-amber-600">账户未配置，仅公开行情</Badge>
               : <span>账户 <span className="font-mono" title={descriptor.account_address}>{accountShort(descriptor.account_address)}</span></span>}

@@ -31,6 +31,31 @@
       "target_leg_weights": ["0.8", "1"],
       "account_address": null,
       "unlock_anchors": null
+    },
+    {
+      "id": "btc-mstr",
+      "label": "BTC / MSTR",
+      "enabled": true,
+      "network": "mainnet",
+      "dex": "",
+      "coins": ["UBTC", "xyz:MSTR"],
+      "legs": [
+        {
+          "kind": "spot",
+          "dex": "",
+          "coin": "UBTC",
+          "quote": "USDC",
+          "token_id": "0x8f254b963e8468305d409b33aa137c67"
+        },
+        {
+          "kind": "perp",
+          "dex": "xyz",
+          "coin": "xyz:MSTR"
+        }
+      ],
+      "target_leg_weights": ["1", "1"],
+      "account_address": null,
+      "unlock_anchors": null
     }
   ]
 }
