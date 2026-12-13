@@ -67,6 +67,15 @@ def list_companies(request: Request, response: Response) -> dict:
     return {"data": research_reports.company_list_payload(snapshot)}
 
 
+@router.get("/research/themes/{theme_id}")
+def theme_detail(theme_id: str, request: Request, response: Response) -> dict:
+    response.headers['Cache-Control'] = 'private, no-store'
+    payload = research_reports.theme_payload(_snapshot(request), theme_id)
+    if payload is None:
+        raise HTTPException(404, "专题不存在或尚未登记结构化看板")
+    return {"data": payload}
+
+
 @router.get("/research/reports/{report_id}")
 def report_detail(report_id: str, request: Request, response: Response, snapshot: str | None = None) -> dict:
     response.headers['Cache-Control'] = 'private, no-store'

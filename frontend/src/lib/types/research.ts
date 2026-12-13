@@ -60,6 +60,107 @@ export interface ResearchReportDetail {
   assets: { path: string; sha256: string; size: number; media_type: string }[];
 }
 
+export interface ResearchThemeSignal {
+  status: string;
+  label: string;
+}
+
+export interface ResearchThemeMetric {
+  id: string;
+  label: string;
+  value: string | null;
+  unit: string;
+  as_of: string | null;
+  status: string;
+  source_ids: string[];
+}
+
+export interface ResearchCdsObservation {
+  as_of: string;
+  value_bps: string;
+  quote_type: string;
+  source_ids: string[];
+}
+
+export interface ResearchLiquidityScenario {
+  status: string;
+  unit: string;
+  opening_as_of: string;
+  opening_headroom: string;
+  known_outflows: {
+    id: string;
+    label: string;
+    value: string;
+    payment_date?: string;
+    window_start?: string;
+    window_end?: string;
+    source_ids: string[];
+  }[];
+  conditional_undrawn_credit: string | null;
+  remaining_headroom: string;
+  headroom_with_credit: string | null;
+  source_ids: string[];
+  coverage_note: string;
+  missing: string[];
+}
+
+export interface ResearchSource {
+  label: string;
+  url: string;
+  published_at?: string;
+  as_of?: string;
+}
+
+export interface ResearchThemeNarrativeItem {
+  id: string;
+  title: string;
+  detail: string;
+  source_ids: string[];
+}
+
+export interface ResearchThemeOverview {
+  headline: string;
+  summary: string;
+  observations: ResearchThemeNarrativeItem[];
+  risk_chain: ResearchThemeNarrativeItem[];
+  methodology: string;
+  limitations: string[];
+  sources: Record<string, ResearchSource>;
+}
+
+export interface ResearchThemeModule {
+  issuer_id: string;
+  slug: string;
+  name: string;
+  legal_name: string;
+  summary: string;
+  security: ResearchSecurity;
+  report_id: string;
+  report_anchor: string;
+  reports: ResearchReportSummary[];
+  market_as_of: string | null;
+  financial_as_of: string | null;
+  market_signal: ResearchThemeSignal;
+  liquidity_signal: ResearchThemeSignal;
+  metrics: ResearchThemeMetric[];
+  cds_observations: ResearchCdsObservation[];
+  liquidity_scenario: ResearchLiquidityScenario;
+  watch_items: { id: string; label: string; detail: string; source_ids: string[] }[];
+  sources: Record<string, ResearchSource>;
+}
+
+export interface ResearchThemeDetail {
+  snapshot_id: string;
+  generated_at: string;
+  entity_id: string;
+  slug: string;
+  title: string;
+  report: ResearchReportSummary;
+  dashboard_snapshot_id: string;
+  overview: ResearchThemeOverview;
+  modules: ResearchThemeModule[];
+}
+
 export const REPORT_TYPE_LABEL: Record<ResearchReportType, string> = {
   company_research: "主报告",
   topic: "专题",

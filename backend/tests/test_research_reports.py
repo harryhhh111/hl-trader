@@ -58,7 +58,7 @@ def test_canonical_index_migration_preserves_source_and_manifest(library: Path, 
     canonical.parent.mkdir(parents=True)
     legacy.rename(canonical)
     manifest = build_snapshot(library, tmp_path / "out")
-    assert manifest["totals"] == {"companies": 5, "reports": 7}
+    assert manifest["totals"] == {"companies": 5, "reports": 7, "themes": 0}
     assert manifest["source"]["index_path"] == research_reports.INDEX_RELATIVE_PATH
     assert not legacy.exists()
 
@@ -131,7 +131,7 @@ def test_snapshot_selects_only_company_reports(library: Path, tmp_path: Path) ->
     assert "archived-co" in excluded
     assert "ai-chain-topic" in excluded
     assert "markdown-only" in excluded
-    assert manifest["totals"] == {"companies": 5, "reports": 7}
+    assert manifest["totals"] == {"companies": 5, "reports": 7, "themes": 0}
 
 
 def test_cross_directory_reports_merge_into_one_company(library: Path, tmp_path: Path) -> None:
@@ -290,7 +290,7 @@ def test_valid_empty_index_produces_an_explicit_empty_snapshot(library: Path, tm
     document["reports"] = []
     _write_index(library, document)
     manifest = build_snapshot(library, tmp_path / "out")
-    assert manifest["totals"] == {"companies": 0, "reports": 0}
+    assert manifest["totals"] == {"companies": 0, "reports": 0, "themes": 0}
     snapshot = load_snapshot(tmp_path / "out")
     assert snapshot.manifest.companies == []
 
@@ -458,6 +458,7 @@ def test_research_api_requires_a_session(snapshot_root: Path) -> None:
     )
     client = TestClient(app)
     assert client.get("/api/v1/research/companies").status_code == 401
+    assert client.get("/api/v1/research/themes/ai-bubble").status_code == 401
     assert client.get("/api/v1/research/reports/msft-main").status_code == 401
 
 

@@ -145,17 +145,27 @@ class ResearchSync:
     def check_selection(self, manifest):
         index = self.source / manifest["source"]["index_path"]
         document = json.loads(index.read_bytes())
-        eligible = {r["report_id"] for r in document["reports"]
-                    if re.fullmatch(r"company:[a-z0-9]+(?:-[a-z0-9]+)*", r.get("entity_id") or "")
-                    and r["status"] in {"draft", "ready"}
-                    and r["report_type"] in {"company_research", "topic", "update"}
-                    and Path(r["entry_path"]).suffix.lower() in {".html", ".htm"}}
+        eligible = set()
+        for report in document["reports"]:
+            entity_id = report.get("entity_id") or ""
+            company = re.fullmatch(r"company:[a-z0-9]+(?:-[a-z0-9]+)*", entity_id)
+            theme = (re.fullmatch(r"topic:[a-z0-9]+(?:-[a-z0-9]+)*", entity_id)
+                     and report["report_type"] == "topic"
+                     and sum(Path(path).name == "dashboard.json" for path in report.get("assets", [])) == 1)
+            if ((company or theme) and report["status"] in {"draft", "ready"}
+                    and report["report_type"] in {"company_research", "topic", "update"}
+                    and Path(report["entry_path"]).suffix.lower() in {".html", ".htm"}):
+                eligible.add(report["report_id"])
         missing = eligible - manifest["reports"].keys()
         identity_errors = [item for item in manifest["excluded"] if not item["report_id"]]
         if missing or identity_errors:
-            raise ReleaseError("候选公司 HTML 或身份入口未通过校验，停止发布：" +
-                               json.dumps([r for r in manifest["excluded"]
-                                           if r["report_id"] in missing or not r["report_id"]], ensure_ascii=False))
+            details = {
+                "missing": sorted(missing),
+                "errors": [item for item in manifest["excluded"]
+                           if item["report_id"] in missing or not item["report_id"]],
+            }
+            raise ReleaseError("候选公司 HTML、结构化专题或身份入口未通过校验，停止发布：" +
+                               json.dumps(details, ensure_ascii=False))
         if not manifest["totals"]["companies"] or not manifest["totals"]["reports"]:
             raise ReleaseError("候选快照没有公司 HTML，停止发布以保留线上内容")
 

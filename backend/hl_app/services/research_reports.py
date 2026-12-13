@@ -1,4 +1,4 @@
-"""Immutable display snapshots of company research HTML reports.
+"""Immutable display snapshots of research HTML reports and structured themes.
 
 The only source of truth is the research library index
 ``研究流程/index/html-index.json`` (with a legacy path fallback). This module
@@ -30,6 +30,7 @@ from urllib.parse import quote, unquote
 import yaml
 
 from .research_display import DisplayError, StaticDisplay, DISPLAY_REVISION, local_reference, srcset_items
+from .research_themes import ThemeDashboardError, module_payload, parse_dashboard
 
 
 class ResearchReportError(RuntimeError):
@@ -60,6 +61,7 @@ ALLOWED_LAYOUTS = frozenset({"standard", "legacy"})
 
 REPORT_ID_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 COMPANY_ENTITY_PATTERN = re.compile(r"^company:[a-z0-9]+(?:-[a-z0-9]+)*$")
+TOPIC_ENTITY_PATTERN = re.compile(r"^topic:[a-z0-9]+(?:-[a-z0-9]+)*$")
 ENTITY_PATTERN = re.compile(r"^(company|topic|protocol|token|other):[a-z0-9]+(?:-[a-z0-9]+)*$")
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
@@ -869,6 +871,7 @@ class SnapshotManifest:
     source: dict[str, Any]
     totals: dict[str, int]
     companies: list[SnapshotCompany]
+    themes: list[dict[str, Any]]
     reports: dict[str, SnapshotReport]
     files: dict[str, dict[str, Any]]
     originals: dict[str, dict[str, Any]]
@@ -883,6 +886,7 @@ class SnapshotManifest:
             "source": dict(self.source),
             "totals": dict(self.totals),
             "companies": [item.to_dict() for item in self.companies],
+            "themes": list(self.themes),
             "reports": {key: value.to_dict() for key, value in self.reports.items()},
             "files": dict(self.files),
             "originals": dict(self.originals),
@@ -933,6 +937,7 @@ class SnapshotManifest:
             source=dict(document.get("source", {})),
             totals=dict(document.get("totals", {})),
             companies=companies,
+            themes=list(document.get("themes", [])),
             reports=reports,
             files=dict(document.get("files", {})),
             originals=dict(document.get("originals", {})),
@@ -1023,6 +1028,17 @@ def _git_provenance(source_root: Path) -> dict[str, Any]:
     return provenance
 
 
+def _theme_dashboard_path(entry: ReportEntry) -> str | None:
+    if (
+        entry.entity_id is None
+        or not TOPIC_ENTITY_PATTERN.match(entry.entity_id)
+        or entry.report_type != "topic"
+    ):
+        return None
+    paths = [path for path in entry.assets if PurePosixPath(path).name == "dashboard.json"]
+    return paths[0] if len(paths) == 1 else None
+
+
 def _select_candidates(index: SourceIndex) -> tuple[list[ReportEntry], list[dict[str, str]]]:
     candidates: list[ReportEntry] = []
     excluded: list[dict[str, str]] = []
@@ -1033,10 +1049,12 @@ def _select_candidates(index: SourceIndex) -> tuple[list[ReportEntry], list[dict
         if entry.status not in ALLOWED_STATUSES:
             excluded.append({"report_id": entry.report_id, "reason": f"交付状态 {entry.status} 不进入公司研究列表"})
             continue
-        if entry.entity_id is None or not COMPANY_ENTITY_PATTERN.match(entry.entity_id):
-            excluded.append({"report_id": entry.report_id, "reason": "未登记公司主体"})
-            continue
-        candidates.append(entry)
+        if entry.entity_id is not None and (
+            COMPANY_ENTITY_PATTERN.match(entry.entity_id) or _theme_dashboard_path(entry)
+        ):
+            candidates.append(entry)
+        else:
+            excluded.append({"report_id": entry.report_id, "reason": "未登记公司主体或结构化专题看板"})
     return candidates, excluded
 
 
@@ -1321,7 +1339,8 @@ def _build_companies(
 ) -> list[SnapshotCompany]:
     grouped: dict[str, list[SnapshotReport]] = {}
     for report in reports:
-        grouped.setdefault(report.entity_id, []).append(report)
+        if COMPANY_ENTITY_PATTERN.match(report.entity_id):
+            grouped.setdefault(report.entity_id, []).append(report)
     companies: list[SnapshotCompany] = []
     for entity_id, members in grouped.items():
         ordered = sorted(members, key=_report_sort_key)
@@ -1435,10 +1454,41 @@ def build_snapshot(source_root: Path, output_root: Path) -> dict[str, Any]:
         accepted.append(report)
         display_copies[candidate.entry.entry_path] = display_html.encode("utf-8")
 
+    companies = _build_companies(accepted, identities)
+    themes: list[dict[str, Any]] = []
+    valid_theme_ids: set[str] = set()
+    accepted_by_id = {report.report_id: report for report in accepted}
+    report_entities = {report_id: report.entity_id for report_id, report in accepted_by_id.items()}
+    for candidate in prepared:
+        dashboard_path = _theme_dashboard_path(candidate.entry)
+        report = accepted_by_id.get(candidate.entry.report_id)
+        if dashboard_path is None or report is None:
+            continue
+        normalized_path = _safe_relative_path(dashboard_path)
+        try:
+            if normalized_path is None:
+                raise ThemeDashboardError("专题看板路径无效")
+            dashboard = parse_dashboard(
+                candidate.payloads[normalized_path],
+                topic_id=report.entity_id,
+                report_entities=report_entities,
+            )
+        except (ThemeDashboardError, KeyError, TypeError) as exc:
+            excluded.append({"report_id": report.report_id, "reason": f"专题看板无效：{exc}"})
+            continue
+        valid_theme_ids.add(report.report_id)
+        themes.append({
+            "entity_id": report.entity_id,
+            "report_id": report.report_id,
+            "dashboard_path": normalized_path,
+            "dashboard": dashboard,
+        })
+    accepted = [
+        report for report in accepted
+        if COMPANY_ENTITY_PATTERN.match(report.entity_id) or report.report_id in valid_theme_ids
+    ]
     if candidates and not accepted:
         raise ResearchReportError("候选报告全部不可用，保留当前快照指针不变")
-
-    companies = _build_companies(accepted, identities)
 
     # Hash everything that will be copied so the snapshot id is content addressed.
     file_records: dict[str, dict[str, Any]] = {}
@@ -1480,7 +1530,7 @@ def build_snapshot(source_root: Path, output_root: Path) -> dict[str, Any]:
 
     provenance = _git_provenance(source_root)
     digest = hashlib.sha256()
-    digest.update(f"schema={SNAPSHOT_SCHEMA_VERSION};display={DISPLAY_REVISION}\n".encode())
+    digest.update(f"schema={SNAPSHOT_SCHEMA_VERSION};display={DISPLAY_REVISION};theme=1\n".encode())
     digest.update(f"index={index.index_sha256}\n".encode())
     digest.update(f"commit={provenance.get('commit')}\n".encode())
     digest.update(f"dirty={provenance.get('dirty')}\n".encode())
@@ -1522,8 +1572,13 @@ def build_snapshot(source_root: Path, output_root: Path) -> dict[str, Any]:
             "identity_files": sorted(identity_files),
             "display_revision": DISPLAY_REVISION,
         },
-        totals={"companies": len(companies), "reports": len(accepted)},
+        totals={
+            "companies": len(companies),
+            "reports": sum(len(company.report_ids) for company in companies),
+            "themes": len(themes),
+        },
         companies=companies,
+        themes=themes,
         reports={report.report_id: report for report in accepted},
         files=file_records,
         originals=original_records,
@@ -1769,7 +1824,7 @@ def company_list_payload(snapshot: LoadedSnapshot) -> dict[str, Any]:
         "generated_at": manifest.generated_at,
         "totals": {
             "companies": len(manifest.companies),
-            "reports": len(manifest.reports),
+            "reports": sum(len(company.report_ids) for company in manifest.companies),
         },
         "companies": [company_payload(snapshot, company) for company in manifest.companies],
         "diagnostics": {
@@ -1784,10 +1839,43 @@ def company_list_payload(snapshot: LoadedSnapshot) -> dict[str, Any]:
     }
 
 
+def theme_payload(snapshot: LoadedSnapshot, theme_id: str) -> dict[str, Any] | None:
+    manifest = snapshot.manifest
+    slug = theme_id.removeprefix("topic:")
+    if not REPORT_ID_PATTERN.fullmatch(slug):
+        return None
+    entity_id = f"topic:{slug}"
+    theme = next((item for item in manifest.themes if item["entity_id"] == entity_id), None)
+    if theme is None:
+        return None
+    overview = manifest.reports[theme["report_id"]]
+    modules = []
+    for issuer in theme["dashboard"]["issuers"]:
+        module = module_payload(issuer)
+        module["slug"] = issuer["issuer_id"].removeprefix("company:")
+        company = next((item for item in manifest.companies if item.entity_id == issuer["issuer_id"]), None)
+        module["reports"] = [
+            report_summary(manifest.reports[report_id])
+            for report_id in (company.report_ids if company else [])
+        ]
+        modules.append(module)
+    return {
+        "snapshot_id": manifest.snapshot_id,
+        "generated_at": manifest.generated_at,
+        "entity_id": entity_id,
+        "slug": slug,
+        "title": overview.title,
+        "report": report_summary(overview),
+        "dashboard_snapshot_id": theme["dashboard"]["snapshot_id"],
+        "overview": theme["dashboard"]["overview"],
+        "modules": modules,
+    }
+
+
 def report_detail_payload(snapshot: LoadedSnapshot, report_id: str) -> dict[str, Any] | None:
     manifest = snapshot.manifest
     report = manifest.reports.get(report_id)
-    if report is None:
+    if report is None or not COMPANY_ENTITY_PATTERN.fullmatch(report.entity_id):
         return None
     company = next((item for item in manifest.companies if item.entity_id == report.entity_id), None)
     siblings = [

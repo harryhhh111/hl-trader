@@ -62,8 +62,13 @@ export function ResearchReportPage() {
   const [params] = useSearchParams();
   const query = params.get("q") ?? "";
   const snapshot = params.get("snapshot") ?? "";
+  const from = params.get("from") ?? "";
+  const moduleSlug = params.get("module") ?? "";
   const location = useLocation();
-  const backHref = query ? `/research?q=${encodeURIComponent(query)}` : "/research";
+  const backHref = from === "ai-bubble"
+    ? `/ai-bubble/modules/${encodeURIComponent(moduleSlug)}`
+    : query ? `/research?q=${encodeURIComponent(query)}` : "/research";
+  const backLabel = from === "ai-bubble" ? "返回软银风险看板" : "返回公司研究";
   const detail = useQuery({
     queryKey: snapshot ? ["research-report", reportId, snapshot] : ["research-report", reportId],
     queryFn: () => researchApi.report(reportId, snapshot),
@@ -75,6 +80,8 @@ export function ResearchReportPage() {
   const siblingLink = (report: ResearchReportSummary) => {
     const next = new URLSearchParams();
     if (query) next.set("q", query);
+    if (from) next.set("from", from);
+    if (moduleSlug) next.set("module", moduleSlug);
     if (data?.snapshot_id) next.set("snapshot", data.snapshot_id);
     return `/research/reports/${encodeURIComponent(report.report_id)}${next.size ? `?${next}` : ""}`;
   };
@@ -84,7 +91,7 @@ export function ResearchReportPage() {
       <div className="flex flex-wrap items-center gap-2">
         <Button asChild variant="outline" size="sm">
           <Link to={backHref}>
-            <ArrowLeft className="w-4 h-4 mr-2" />返回公司研究
+            <ArrowLeft className="w-4 h-4 mr-2" />{backLabel}
           </Link>
         </Button>
         {query && <span className="text-xs text-muted-foreground">返回后保留搜索条件「{query}」</span>}
@@ -108,7 +115,9 @@ export function ResearchReportPage() {
               <CardContent className="py-4 space-y-3">
                 <div className="space-y-1">
                   <h2 className="text-base font-semibold leading-snug">{data.report.title}</h2>
-                  <p className="text-sm text-muted-foreground">{data.company.name}</p>
+                  <p className="text-sm text-muted-foreground">
+                    {data.company.entity_id === "company:softbank-group" ? "软银公司研究" : data.company.name}
+                  </p>
                 </div>
                 <ReportBadges report={data.report} />
                 <div className="space-y-1 border-t pt-3">

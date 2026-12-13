@@ -108,6 +108,22 @@ class PublishingTests(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseError, "co-main"):
             self.tool.check_selection(incomplete)
         self.assertEqual((self.output / "current.json").read_bytes(), self.before)
+    def test_structured_theme_is_included_in_publication_selection(self):
+        self.tool.source.mkdir()
+        (self.tool.source / "index.json").write_text(json.dumps({"reports": [
+            {"report_id": "co-main", "entity_id": "company:co", "status": "ready",
+             "report_type": "company_research", "entry_path": "CO/main.html", "assets": []},
+            {"report_id": "ai-bubble", "entity_id": "topic:ai-bubble", "status": "ready",
+             "report_type": "topic", "entry_path": "AI/reports/main.html",
+             "assets": ["AI/reports/assets/dashboard.json"]},
+        ]}))
+        selected = copy.deepcopy(self.new)
+        selected["reports"]["ai-bubble"] = {}
+        selected["totals"]["themes"] = 1
+        self.tool.check_selection(selected)
+        del selected["reports"]["ai-bubble"]
+        with self.assertRaisesRegex(ReleaseError, "ai-bubble"):
+            self.tool.check_selection(selected)
 
 
 class GitSyncTests(unittest.TestCase):
