@@ -31,6 +31,15 @@ export const canResolveManagedAdjustmentNotSent = (report: HlAdjustmentReport | 
       && leg.cloid == null && leg.nonce == null && leg.oid == null && Number(leg.confirmed_qty) === 0;
   });
 
+export const canReconcileManagedAdjustmentRejection = (report: HlAdjustmentReport | null) => report != null
+  && report.managed_status === 'unknown'
+  && report.legs.length === 2
+  && report.legs.every((leg) => leg.status === 'unknown'
+    && leg.cloid != null && /^0x[0-9a-f]{32}$/.test(leg.cloid)
+    && leg.oid == null && Number(leg.confirmed_qty) === 0
+    && leg.result?.includes('HTTP 422') === true
+    && leg.result.includes('Failed to deserialize the JSON body into the target type: action:'));
+
 export function PositionAdjustment({ descriptor, configRevision, initialTarget = '2000', buttonLabel = '调整仓位', legIndices }: {
   descriptor: HlPairDescriptor;
   configRevision: string;
@@ -124,6 +133,19 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
     },
   });
 
+  const reconcileRejection = useMutation({
+    mutationFn: async () => {
+      if (!report?.request_id) throw new Error('待核对 request_id 缺失');
+      return hyperliquidPairsApi.reconcileManagedAdjustmentRejection(descriptor.id, report.request_id);
+    },
+    onSuccess: async (result) => {
+      setReport(result);
+      setActionError('');
+      await qc.invalidateQueries({ queryKey: ['hl-managed-wallet', descriptor.id, account] });
+      await refreshHyperliquid(qc, descriptor.id);
+    },
+  });
+
   const reloadReport = useMutation({
     mutationFn: async () => {
       if (!report?.request_id) throw new Error('待核对 request_id 缺失');
@@ -148,6 +170,7 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
     preview.reset();
     managed.reset();
     resolveNotSent.reset();
+    reconcileRejection.reset();
     reloadReport.reset();
   }, [descriptor.id, account, configRevision, initialTarget, legIndices]);
 
@@ -195,8 +218,9 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
     setActionError('');
     preview.mutate();
   };
-  const busy = preview.isPending || managed.isPending || resolveNotSent.isPending || reloadReport.isPending || report?.managed_status === 'running';
+  const busy = preview.isPending || managed.isPending || resolveNotSent.isPending || reconcileRejection.isPending || reloadReport.isPending || report?.managed_status === 'running';
   const canResolveNotSent = canResolveManagedAdjustmentNotSent(report);
+  const canReconcileRejection = canReconcileManagedAdjustmentRejection(report);
   const hasConfirmedFill = adjustmentHasConfirmedFill(report);
   const hasUnfinishedOrder = report?.legs.some((leg) => Number(leg.order_qty) > 0 && leg.status !== 'filled') ?? false;
   const needsRecovery = report == null ? recoveryRequest != null : report.status === 'incomplete';
@@ -445,6 +469,12 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
                     {resolveNotSent.isPending ? '正在核对回执…' : '核对未发送并解除阻塞'}
                   </Button>
                   {resolveNotSent.isError && <p className="text-rose-600" role="alert">{errorText(resolveNotSent.error)}</p>}
+                </div> : canReconcileRejection ? <div className="space-y-2 rounded-md bg-amber-500/10 p-3">
+                  <p className="text-amber-700">原响应已明确为交易所请求格式拒绝。系统将只读查询本页两个 cloid；全部为 unknownOid 时才按未接受结案并解除阻塞，不会取消或发送订单。</p>
+                  <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => reconcileRejection.mutate()}>
+                    {reconcileRejection.isPending ? '正在向交易所核对…' : '核对交易所拒单并解除阻塞'}
+                  </Button>
+                  {reconcileRejection.isError && <p className="text-rose-600" role="alert">{errorText(reconcileRejection.error)}</p>}
                 </div> : <div className="space-y-2 rounded-md border border-rose-200 bg-rose-500/5 p-3" role="alert">
                   <p className="font-medium text-rose-700">该请求已有动作或订单标识，不能直接重新下单。</p>
                   <ol className="list-decimal space-y-1 pl-5 text-muted-foreground">

@@ -80,6 +80,19 @@ def report(revision: str, request_id: str, status="succeeded") -> dict:
     }
 
 
+def rejection_report(revision: str, request_id: str) -> dict:
+    value = report(revision, request_id, "unknown")
+    for index, leg in enumerate(value["legs"]):
+        leg.update(
+            status="unknown",
+            cloid=f"0x{chr(ord('a') + index) * 32}",
+            oid=None,
+            confirmed_qty="0",
+            result="结果未知: HTTP 422 Unprocessable Entity body=Failed to deserialize the JSON body into the target type: action: Invalid number of decimals",
+        )
+    return value
+
+
 def preview(ready, request_id: str) -> dict:
     return managed.preview_managed(
         ready.runtime_url, "nbis-crwv", ADDRESS_LOWER, pairs.load_pairs()[0],
@@ -218,6 +231,54 @@ def test_resolve_not_sent_refuses_action_id(ready, monkeypatch, tmp_path) -> Non
     assert execute(ready, request_id)["managed_status"] == "unknown"
     with pytest.raises(wallets.WalletError, match="动作 ID"):
         managed.resolve_not_sent(ready.runtime_url, "nbis-crwv", request_id)
+
+
+def test_deserialization_rejection_reconciles_and_allows_fresh_preview(ready, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HL_APP_EXECUTION_STATE_DIR", str(tmp_path / "state"))
+    request_id = str(uuid.uuid4())
+    monkeypatch.setattr(managed.adjustments, "preview", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], request_id, "preview"))
+    preview(ready, request_id)
+    monkeypatch.setattr(
+        managed.adjustments, "_invoke",
+        lambda *_args, **_kwargs: rejection_report(pairs.load_pairs()[0], request_id),
+    )
+    assert execute(ready, request_id)["managed_status"] == "unknown"
+    calls = []
+
+    def status(network, account, cloid):
+        calls.append((network, account, cloid))
+        return {"status": "unknownOid"}
+
+    monkeypatch.setattr(managed.reconciliation, "order_status", status)
+    resolved = managed.resolve_deserialization_rejection(ready.runtime_url, "nbis-crwv", request_id)
+    assert resolved["managed_status"] == "incomplete"
+    assert resolved["error_code"] == "exchange_rejected"
+    assert all(leg["status"] == "rejected" for leg in resolved["legs"])
+    assert len(calls) == 2
+    assert managed.resolve_deserialization_rejection(ready.runtime_url, "nbis-crwv", request_id) == resolved
+    assert len(calls) == 2
+    assert preview(ready, str(uuid.uuid4()))["managed_status"] == "previewed"
+
+
+def test_reconciliation_refuses_known_order_and_keeps_lock(ready, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HL_APP_EXECUTION_STATE_DIR", str(tmp_path / "state"))
+    request_id = str(uuid.uuid4())
+    monkeypatch.setattr(managed.adjustments, "preview", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], request_id, "preview"))
+    preview(ready, request_id)
+    monkeypatch.setattr(
+        managed.adjustments, "_invoke",
+        lambda *_args, **_kwargs: rejection_report(pairs.load_pairs()[0], request_id),
+    )
+    execute(ready, request_id)
+    monkeypatch.setattr(
+        managed.reconciliation, "order_status",
+        lambda _network, _account, cloid: {"status": "order" if cloid.endswith("a" * 32) else "unknownOid"},
+    )
+    with pytest.raises(wallets.WalletError, match="已找到至少一个订单"):
+        managed.resolve_deserialization_rejection(ready.runtime_url, "nbis-crwv", request_id)
+    assert managed.get_managed_execution(ready.runtime_url, "nbis-crwv", request_id)["managed_status"] == "unknown"
+    with pytest.raises(wallets.WalletError, match="执行中或待核对"):
+        preview(ready, str(uuid.uuid4()))
 
 
 def test_wallet_restores_latest_incomplete_until_success(ready, monkeypatch, tmp_path) -> None:

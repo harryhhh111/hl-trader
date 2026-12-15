@@ -91,7 +91,7 @@ export function HyperliquidAdjustmentGuidePage() {
             <p><span className="font-medium">调仓预览：</span><span className="text-muted-foreground">只显示计划，尚未下单。</span></p>
             <p><span className="font-medium">调仓已完成：</span><span className="text-muted-foreground">两腿订单均已全部成交，并已核对交易所实际持仓。</span></p>
             <p><span className="font-medium">调仓未完成：</span><span className="text-muted-foreground">发生拒单或部分成交。页面会明确区分没有成交与已有成交，并提供重新预览入口；已有成交时必须按最新实际仓位预览补差，不重复执行原请求。关闭或刷新页面后仍可点击“处理未完成调仓”返回，后续成功调仓才清除恢复状态。若不继续原目标，可先修改希望保留的基准目标再预览。系统不会自动补单。</span></p>
-            <p><span className="font-medium text-rose-600">调仓结果未知：</span><span className="text-muted-foreground">可能发生超时、断线或持仓核对不一致。禁止直接重试，应记录 action ID 和 cloid，先人工核对交易所订单、成交和实际持仓。若动作与订单标识均为空，可点击“核对未发送并解除阻塞”；无需交易腿只有在动作和数量均为零时才符合条件。服务端确认没有成交或执行回执后会标为未执行，存在订单标识、成交或回执时不会开放解除。</span></p>
+            <p><span className="font-medium text-rose-600">调仓结果未知：</span><span className="text-muted-foreground">可能发生超时、断线或持仓核对不一致。禁止直接重试，应记录 action ID 和 cloid，先核对交易所订单、成交和实际持仓。若动作与订单标识均为空，可点击“核对未发送并解除阻塞”；若原响应明确为 action 反序列化 HTTP 422 且两腿均有 cloid，可点击“核对交易所拒单并解除阻塞”，服务端只读查询所有 cloid，全部为 unknownOid 才结案。找到订单、已有成交、普通超时或查询异常时不会自动解除，仍须人工核清。核对操作不会取消或发送订单。</span></p>
           </CardContent>
         </Card>
       </div>

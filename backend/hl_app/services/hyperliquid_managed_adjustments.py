@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from . import hyperliquid_adjustments as adjustments
 from . import hyperliquid_pairs as pairs_service
 from . import hyperliquid_wallets as wallets
 from . import hyperliquid_wallet_authorization as authorization
+from . import hyperliquid_order_reconciliation as reconciliation
 from . import hyperliquid_wallet_crypto as wallet_crypto
 
 TERMINAL_STATUSES = {"succeeded", "incomplete", "failed"}
@@ -126,6 +128,31 @@ def _require_pre_send_unknown(row: dict) -> None:
             raise wallets.WalletError(409, "该请求已有订单标识，不能按未发送解除；请按订单回执人工核对")
         if adjustments._decimal(str(leg.get("confirmed_qty", "")), "成交数量") != Decimal("0"):
             raise wallets.WalletError(409, "该请求已有成交数量，不能按未发送解除")
+
+
+def _deserialization_rejection_legs(row: dict) -> list[dict]:
+    result = row["result"] if isinstance(row["result"], dict) else {}
+    legs = result.get("legs")
+    if not isinstance(legs, list) or len(legs) != 2:
+        raise wallets.WalletError(409, "该请求缺少完整的两腿回执，不能自动核对拒单")
+    for leg in legs:
+        if not isinstance(leg, dict) or leg.get("status") != "unknown":
+            raise wallets.WalletError(409, "只有结果未知的两腿请求可以自动核对拒单")
+        detail = leg.get("result")
+        if (
+            not isinstance(detail, str)
+            or "HTTP 422" not in detail
+            or reconciliation.DESERIALIZATION_REJECTION not in detail
+        ):
+            raise wallets.WalletError(409, "原响应不是明确的 action 反序列化拒单，必须继续人工核对")
+        cloid = leg.get("cloid")
+        if not isinstance(cloid, str) or not reconciliation.CLOID_RE.fullmatch(cloid):
+            raise wallets.WalletError(409, "该请求缺少合法 cloid，不能自动核对拒单")
+        if leg.get("oid") is not None or adjustments._decimal(
+            str(leg.get("confirmed_qty", "")), "成交数量"
+        ) != Decimal("0"):
+            raise wallets.WalletError(409, "该请求已有订单 ID 或成交，不能按未接受结案")
+    return legs
 
 
 def _matching_existing(row: dict | None, session: SessionInfo, payload_hash: str) -> dict | None:
@@ -419,6 +446,64 @@ def resolve_not_sent(url: str, pair_id: str, request_id: str, owner_account_id: 
         "failed",
         "not_sent_confirmed",
         "已核对：未生成 action_id、cloid、nonce 或订单 ID，且不存在该 request_id 的执行回执；按执行器先保存回执、后发送订单的顺序，本次未发送订单，已解除阻塞",
+        expected_status="unknown",
+    )
+
+
+def resolve_deserialization_rejection(
+    url: str, pair_id: str, request_id: str, owner_account_id: int | None = None,
+) -> dict:
+    request_id = _request_id(request_id)
+    _revision, descriptors = pairs_service.load_pairs()
+    descriptor = next((item for item in descriptors if item["id"] == pair_id), None)
+    if descriptor is None:
+        raise wallets.WalletError(404, "未知或停用的 pair")
+    with connect(url, cursor_factory=RealDictCursor) as conn:
+        with conn.cursor() as cursor:
+            row = _request_row(cursor, request_id, owner_account_id=owner_account_id)
+            if row is None or row["pair_id"] != pair_id or row["network"] != descriptor["network"]:
+                raise wallets.WalletError(404, "调仓请求不存在")
+            if row["status"] == "incomplete" and row["error_code"] == "exchange_rejected":
+                return _view(row)
+            if row["status"] != "unknown":
+                raise wallets.WalletError(409, "只有待核对请求可以执行交易所拒单核对")
+            legs = _deserialization_rejection_legs(row)
+            account = row["account_address"]
+            network = row["network"]
+    try:
+        checks = [
+            {
+                "coin": leg["coin"],
+                "cloid": leg["cloid"],
+                "response": reconciliation.order_status(network, account, leg["cloid"]),
+            }
+            for leg in legs
+        ]
+    except reconciliation.ReconciliationError as exc:
+        raise wallets.WalletError(exc.status_code, exc.detail) from exc
+    if any(check["response"]["status"] != "unknownOid" for check in checks):
+        raise wallets.WalletError(409, "交易所已找到至少一个订单，不能按未接受结案；请继续核对成交和持仓")
+    result = dict(row["result"] or {})
+    result["status"] = "incomplete"
+    result["legs"] = [dict(leg) for leg in legs]
+    for leg in result["legs"]:
+        leg["status"] = "rejected"
+        leg["result"] = "交易所拒绝请求格式，cloid 查询为 unknownOid；订单未被接受"
+    result["reconciliation"] = {
+        "type": "http_422_action_deserialization",
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "orders": [
+            {"coin": check["coin"], "cloid": check["cloid"], "status": "unknownOid"}
+            for check in checks
+        ],
+    }
+    return _finish(
+        url,
+        request_id,
+        "incomplete",
+        "exchange_rejected",
+        "已完成交易所只读核对：原响应为 action 反序列化 HTTP 422，且所有 cloid 均为 unknownOid；订单未被接受，现按已知拒单结案。未取消或发送任何订单，可按最新仓位重新预览",
+        result,
         expected_status="unknown",
     )
 
