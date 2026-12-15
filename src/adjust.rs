@@ -2726,6 +2726,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconciled_rejection_allows_fresh_preview() {
+        let (server, fixture) = setup(vec![account("250", "-30")]).await;
+        let exchange = server.mock(|when, then| {
+            when.method(httpmock::Method::POST).path("/exchange");
+            then.status(500).body("timeout");
+        });
+        let adapter = Adapter::with_base_url(&server.base_url());
+        let mut rejected = run_adjust(&adapter, Some(&signer()), &fixture.request(), true)
+            .await
+            .unwrap();
+        assert_eq!(rejected.status, AdjustmentStatus::Unknown);
+        rejected.status = AdjustmentStatus::Incomplete;
+        for leg in &mut rejected.legs {
+            leg.status = AdjustmentLegStatus::Rejected;
+            leg.result = Some("交易所已拒绝，cloid 核对无订单".into());
+        }
+        AdjustStore::new(
+            fixture.state_dir.as_path(),
+            "nbis-crwv",
+            USER.parse().unwrap(),
+        )
+        .save(&rejected)
+        .unwrap();
+
+        let preview = run_adjust(&adapter, None, &fixture.request(), false)
+            .await
+            .unwrap();
+        assert_eq!(preview.status, AdjustmentStatus::Preview);
+        assert_eq!(exchange.calls(), 1);
+    }
+
+    #[tokio::test]
     async fn no_op_execute_does_not_create_order_or_state() {
         let (server, fixture) = setup(vec![account("200", "-40")]).await;
         let exchange = server.mock(|when, then| {

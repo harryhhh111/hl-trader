@@ -90,8 +90,8 @@ export function HyperliquidAdjustmentGuidePage() {
           <CardContent className="space-y-2 text-sm">
             <p><span className="font-medium">调仓预览：</span><span className="text-muted-foreground">只显示计划，尚未下单。</span></p>
             <p><span className="font-medium">调仓已完成：</span><span className="text-muted-foreground">两腿订单均已全部成交，并已核对交易所实际持仓。</span></p>
-            <p><span className="font-medium">调仓未完成：</span><span className="text-muted-foreground">发生拒单或部分成交。页面会明确区分没有成交与已有成交，并提供重新预览入口；已有成交时必须按最新实际仓位预览补差，不重复执行原请求。关闭或刷新页面后仍可点击“处理未完成调仓”返回，后续成功调仓才清除恢复状态。若不继续原目标，可先修改希望保留的基准目标再预览。系统不会自动补单。</span></p>
-            <p><span className="font-medium text-rose-600">调仓结果未知：</span><span className="text-muted-foreground">可能发生超时、断线或持仓核对不一致。禁止直接重试，应记录 action ID 和 cloid，先核对交易所订单、成交和实际持仓。若动作与订单标识均为空，可点击“核对未发送并解除阻塞”；若原响应明确为 action 反序列化 HTTP 422 且两腿均有 cloid，可点击“核对交易所拒单并解除阻塞”，服务端只读查询所有 cloid，全部为 unknownOid 才结案。找到订单、已有成交、普通超时或查询异常时不会自动解除，仍须人工核清。核对操作不会取消或发送订单。</span></p>
+            <p><span className="font-medium">调仓未完成：</span><span className="text-muted-foreground">发生拒单或部分成交。点击“继续调仓”即可读取最新实际仓位并生成新预览，不重复执行原请求。关闭或刷新页面后仍可点击“处理未完成调仓”返回。若不继续原目标，可先修改希望保留的基准目标再预览。系统不会自动补单。</span></p>
+            <p><span className="font-medium text-rose-600">调仓结果未知：</span><span className="text-muted-foreground">可能发生超时、断线或持仓核对不一致。打开结果后系统会自动核对原订单和成交，成功后直接按最新仓位生成新预览，原请求不会再次执行。若交易所暂不可查、记录不完整或仍有未终结挂单，页面显示原因并提供“重试核对并继续调仓”。核对只读，不会取消或发送订单。</span></p>
           </CardContent>
         </Card>
       </div>
@@ -103,7 +103,7 @@ export function HyperliquidAdjustmentGuidePage() {
             <li>确认当前账户和 pair；切换账户后必须重新预览。</li>
             <li>确保托管 API Wallet 已在 Hyperliquid 上获得交易账户授权，并核对当前账户配置中的钱包地址和版本。</li>
             <li>托管钱包在账户配置中添加：私钥经浏览器加密后上传，服务端再加密存入数据库；保存和执行前都会实时核对真实授权。删除密文不等于撤销 Agent，仍需在 Hyperliquid 撤销。</li>
-            <li>托管调仓使用持久化 request_id。超时后页面查询原请求，不会生成新订单；结果未知时禁止直接重试，并按 request_id、action ID、cloid 和实际仓位核对。</li>
+            <li>托管调仓使用持久化 request_id。超时后页面查询并核对原请求，不会重复执行原订单；结案后的新预览使用新的 request_id，并按最新实际仓位计算差额。</li>
             <li>调仓弹框不要求输入私钥或连接浏览器钱包。点击“使用托管钱包下单”前必须核对两腿订单，并输入目标金额确认；账户配置中也禁止输入原交易账户私钥。</li>
             <li>托管配置必须使用已获授权的 API Wallet，服务端会在执行前重新核对授权与钱包版本。</li>
             <li>目标两腿有挂单、已有反向持仓，或签名前后仓位发生变化时，系统会拒绝提交，需重新处理并预览。</li>

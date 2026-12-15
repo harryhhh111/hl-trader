@@ -1,6 +1,6 @@
 # 项目功能与验收状态
 
-核对日期：2026-12-13。本页区分当前代码、回归和实际部署证据；真实订单仍需独立验收。早期源码归档、运行模块对照与验证结果见[交付基线](deployment/RELEASE_BASELINE_2026_11_20.md)，后续变更以各自部署记录和本页核对日期为准。
+核对日期：2026-12-15。本页区分当前代码、回归和实际部署证据；真实订单仍需独立验收。早期源码归档、运行模块对照与验证结果见[交付基线](deployment/RELEASE_BASELINE_2026_11_20.md)，后续变更以各自部署记录和本页核对日期为准。
 
 ## 已实现的能力
 
@@ -18,7 +18,7 @@
 | 更新日志 | `/changelog` 展示人工维护的发布说明；页面条目不是完整 Git 提交清单。2026-11-26 已补齐 11 月 14–26 日的已上线功能条目并部署；总览与风险看板简化条目已于 2026-11-30 随两层页面上线；12 月 1 日调仓比例可选条目已部署；12 月 7 日 Spot–Perp 条目已随四 Pair 配置部署 | `cb3cc0e` 及后续页面更新 |
 | 开发验证环境 | 提供 `make test-fast/test-db/test-e2e/test-gateway/verify`；E2E 固定 UTF-8、当前源码和非 root 镜像，Rust 工具链与 Docker Cargo 使用持久缓存 | [运行手册](deployment/INDEPENDENT_APP.md#4-标准验证) |
 | Gateway 动态解析 Web 地址 | nginx 通过 Docker DNS 在请求时解析 Web，缓存 5 秒；Web 重建换 IP 后不再依赖人工 reload。2026-11-25 已部署；隔离测试验证 gateway 不 reload 自动跟随 Web 新地址 | `deploy/docker/nginx.conf`、`make test-gateway`；`.runtime/deployments/manual-recovery-20261125T162003Z.deployed.json` |
-| 发送前未知调仓恢复 | 托管请求只有在动作/订单标识及成交为空、两腿处于 `prepared`／`not_sent` 或零数量 `not_required`、且没有匹配执行回执时，才允许“核对未发送并解除阻塞”；`not_required` 还必须为 `action=none`，有真实标识、成交或回执仍需人工核对。2026-12-15 修复无需交易腿导致恢复入口消失的问题并部署 Web、gateway，当前阻塞请求已核对为 `failed/not_sent_confirmed`，活动请求清空，真实只读差额预览恢复；未创建持久预览请求或发送订单。后端 357 项离线＋103 项数据库测试、Chromium 88 项通过，2 项既有跳过 | `resolve-not-sent`；`.runtime/deployments/adjustment-recovery-20261215T024623Z.deployed.json` |
+| 未知调仓恢复 | 当前源码统一使用 `POST .../managed-executions/{request_id}/reconcile`，内部处理未发送、拒单、普通超时和已有成交，同步数据库与执行器回执；页面自动核对并直接生成新预览，失败时允许重试，原请求绝不重放。2026-12-15 已部署数据库／回执双重结案、历史不一致自愈、通用 cloid 核对及单接口自动恢复；新前端资源为 `/assets/index-CS_uFUgi.js`，旧恢复 API 已移除。未发送真实订单 | `backend/hl_app/services/hyperliquid_managed_adjustments.py`；`.runtime/deployments/simplified-recovery-20261215T161659Z.deployed.json` |
 | 小额调仓差额处理 | 某腿保护价名义不足 10 USD 时跳过并提示，不再阻止另一腿符合条件的订单 | `9e3ad44` |
 | Pair 止盈止损 | 两腿当前未实现盈亏合计、USD 阈值、只读 worker、页面触发提醒和人工确认平仓；规则与事件按用户、pair 和账户关联 | `87ffcd8`；[风险监控说明](HYPERLIQUID_PAIR_RISK_AUTOMATION.md) |
 | 杠杆与增仓前检查 | 显示并手动调整逐合约 Cross / isolated 和 1–3x；增仓在签名、提交及托管同批发送前重读设置，纯减仓和平仓不被该检查阻塞 | `5b9dbcc`、`950e9a4`；[保证金模式说明](HYPERLIQUID_MARGIN_MODES.md) |

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import uuid
 from datetime import datetime, timezone
@@ -106,6 +107,102 @@ def _receipt_exists(pair_id: str, account: str, request_id: str) -> bool:
     return False
 
 
+def _current_receipt(pair_id: str, account: str) -> tuple[Path, dict | None]:
+    path = Path(adjustments._state_dir()) / pair_id / account / "adjust-state.json"
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return path, None
+    except OSError as exc:
+        raise wallets.WalletError(503, "执行回执暂不可读取，请先重试核对") from exc
+    try:
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 1024 * 1024:
+            raise ValueError("invalid execution receipt")
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("invalid execution receipt")
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+        raise wallets.WalletError(409, "当前执行回执无法完整核对") from exc
+    return path, value
+
+
+def _synchronize_reconciled_receipt(pair_id: str, account: str, request_id: str, result: dict) -> None:
+    path, current = _current_receipt(pair_id, account)
+    if current is None or current.get("request_id") != request_id:
+        return
+    if current.get("status") != "unknown":
+        if current.get("status") == result.get("status"):
+            return
+        raise wallets.WalletError(409, "当前执行回执已进入其他状态，不能覆盖")
+    if result.get("status") != "incomplete" or current.get("action_id") != result.get("action_id"):
+        raise wallets.WalletError(409, "拒单结案回执身份不匹配，不能同步")
+    current_legs = current.get("legs")
+    result_legs = result.get("legs")
+    if not isinstance(current_legs, list) or not isinstance(result_legs, list) or len(current_legs) != 2:
+        raise wallets.WalletError(409, "拒单结案回执缺少完整两腿，不能同步")
+    if len(result_legs) != 2 or any(
+        not isinstance(before, dict) or not isinstance(after, dict)
+        or before.get("coin") != after.get("coin") or before.get("cloid") != after.get("cloid")
+        for before, after in zip(current_legs, result_legs)
+    ):
+        raise wallets.WalletError(409, "拒单结案回执的订单标识不匹配，不能同步")
+    temporary = path.with_name(f"adjust-state.reconciled.{uuid.uuid4().hex}.tmp")
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            json.dump(result, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError as exc:
+        raise wallets.WalletError(503, "已核对结案，但执行器回执同步失败，请重试") from exc
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _repair_reconciled_receipt(cursor, pair_id: str, account: str) -> None:
+    _path, current = _current_receipt(pair_id, account)
+    if current is None or current.get("status") != "unknown":
+        return
+    request_id = current.get("request_id")
+    if not isinstance(request_id, str):
+        return
+    try:
+        request_id = _request_id(request_id)
+    except wallets.WalletError:
+        return
+    row = _request_row(cursor, request_id)
+    if (
+        row is None or row["pair_id"] != pair_id or row["account_address"] != account
+        or row["status"] != "incomplete"
+        or row["error_code"] not in {"exchange_rejected", "exchange_reconciled"}
+    ):
+        return
+    _synchronize_reconciled_receipt(pair_id, account, request_id, row["result"])
+
+
+def _with_current_receipt(row: dict) -> dict:
+    if row["status"] != "unknown":
+        return row
+    _path, current = _current_receipt(row["pair_id"], row["account_address"])
+    if (
+        current is None or current.get("request_id") != str(row["request_id"])
+        or not isinstance(current.get("legs"), list) or len(current["legs"]) != 2
+    ):
+        return row
+    merged = dict(row)
+    merged["result"] = current
+    return merged
+
+
 def _require_pre_send_unknown(row: dict) -> None:
     result = row["result"] if isinstance(row["result"], dict) else {}
     if row["action_id"] or result.get("action_id"):
@@ -128,31 +225,6 @@ def _require_pre_send_unknown(row: dict) -> None:
             raise wallets.WalletError(409, "该请求已有订单标识，不能按未发送解除；请按订单回执人工核对")
         if adjustments._decimal(str(leg.get("confirmed_qty", "")), "成交数量") != Decimal("0"):
             raise wallets.WalletError(409, "该请求已有成交数量，不能按未发送解除")
-
-
-def _deserialization_rejection_legs(row: dict) -> list[dict]:
-    result = row["result"] if isinstance(row["result"], dict) else {}
-    legs = result.get("legs")
-    if not isinstance(legs, list) or len(legs) != 2:
-        raise wallets.WalletError(409, "该请求缺少完整的两腿回执，不能自动核对拒单")
-    for leg in legs:
-        if not isinstance(leg, dict) or leg.get("status") != "unknown":
-            raise wallets.WalletError(409, "只有结果未知的两腿请求可以自动核对拒单")
-        detail = leg.get("result")
-        if (
-            not isinstance(detail, str)
-            or "HTTP 422" not in detail
-            or reconciliation.DESERIALIZATION_REJECTION not in detail
-        ):
-            raise wallets.WalletError(409, "原响应不是明确的 action 反序列化拒单，必须继续人工核对")
-        cloid = leg.get("cloid")
-        if not isinstance(cloid, str) or not reconciliation.CLOID_RE.fullmatch(cloid):
-            raise wallets.WalletError(409, "该请求缺少合法 cloid，不能自动核对拒单")
-        if leg.get("oid") is not None or adjustments._decimal(
-            str(leg.get("confirmed_qty", "")), "成交数量"
-        ) != Decimal("0"):
-            raise wallets.WalletError(409, "该请求已有订单 ID 或成交，不能按未接受结案")
-    return legs
 
 
 def _matching_existing(row: dict | None, session: SessionInfo, payload_hash: str) -> dict | None:
@@ -203,6 +275,7 @@ def preview_managed(
             if existing is not None:
                 return _view(existing)
             _active_wallet(cursor, descriptor, account, wallet_version)
+            _repair_reconciled_receipt(cursor, pair_id, account)
             if wallets._active_execution(cursor, descriptor["network"], pair_id, account):
                 raise wallets.WalletError(409, "存在执行中或待核对的调仓，请完成核对后再预览")
     if selected == [0, 1]:
@@ -230,6 +303,7 @@ def preview_managed(
             if existing is not None:
                 return _view(existing)
             wallet = _active_wallet(cursor, descriptor, account, wallet_version)
+            _repair_reconciled_receipt(cursor, pair_id, account)
             if wallets._active_execution(cursor, descriptor["network"], pair_id, account):
                 raise wallets.WalletError(409, "存在执行中或待核对的调仓，请完成核对后再预览")
             cursor.execute(
@@ -338,6 +412,7 @@ def execute_managed(
             if row["status"] != "previewed":
                 return _view(row), 202 if row["status"] == "running" else 200
             wallet = _active_wallet(cursor, descriptor, account, wallet_version)
+            _repair_reconciled_receipt(cursor, pair_id, account)
             if wallets._active_execution(cursor, descriptor["network"], pair_id, account):
                 raise wallets.WalletError(409, "该账户已有执行中或待核对的调仓")
             cursor.execute(
@@ -419,38 +494,17 @@ def get_managed_execution(url: str, pair_id: str, request_id: str, owner_account
             row = _request_row(cursor, request_id, owner_account_id=owner_account_id)
             if row is None or row["pair_id"] != pair_id or row["network"] != descriptor["network"]:
                 raise wallets.WalletError(404, "调仓请求不存在")
-            return _view(row)
+            return _view(_with_current_receipt(row))
 
 
-def resolve_not_sent(url: str, pair_id: str, request_id: str, owner_account_id: int | None = None) -> dict:
-    request_id = _request_id(request_id)
-    _revision, descriptors = pairs_service.load_pairs()
-    descriptor = next((item for item in descriptors if item["id"] == pair_id), None)
-    if descriptor is None:
-        raise wallets.WalletError(404, "未知或停用的 pair")
-    with connect(url, cursor_factory=RealDictCursor) as conn:
-        with conn.cursor() as cursor:
-            row = _request_row(cursor, request_id, lock=True, owner_account_id=owner_account_id)
-            if row is None or row["pair_id"] != pair_id or row["network"] != descriptor["network"]:
-                raise wallets.WalletError(404, "调仓请求不存在")
-            if row["status"] == "failed" and row["error_code"] == "not_sent_confirmed":
-                return _view(row)
-            if row["status"] != "unknown":
-                raise wallets.WalletError(409, "只有待核对请求可以执行未发送核对")
-            _require_pre_send_unknown(row)
-            if _receipt_exists(pair_id, row["account_address"], request_id):
-                raise wallets.WalletError(409, "已找到该请求的执行回执，不能按未发送解除；请按回执人工核对")
-    return _finish(
-        url,
-        request_id,
-        "failed",
-        "not_sent_confirmed",
-        "已核对：未生成 action_id、cloid、nonce 或订单 ID，且不存在该 request_id 的执行回执；按执行器先保存回执、后发送订单的顺序，本次未发送订单，已解除阻塞",
-        expected_status="unknown",
-    )
+TERMINAL_ORDER_STATUSES = {
+    "filled", "canceled", "rejected", "marginCanceled", "vaultWithdrawalCanceled",
+    "openInterestCapCanceled", "selfTradeCanceled", "reduceOnlyCanceled", "siblingFilledCanceled",
+    "delistedCanceled", "liquidatedCanceled", "scheduledCancel", "rejectedReduceOnly",
+}
 
 
-def resolve_deserialization_rejection(
+def reconcile_execution(
     url: str, pair_id: str, request_id: str, owner_account_id: int | None = None,
 ) -> dict:
     request_id = _request_id(request_id)
@@ -463,48 +517,131 @@ def resolve_deserialization_rejection(
             row = _request_row(cursor, request_id, owner_account_id=owner_account_id)
             if row is None or row["pair_id"] != pair_id or row["network"] != descriptor["network"]:
                 raise wallets.WalletError(404, "调仓请求不存在")
-            if row["status"] == "incomplete" and row["error_code"] == "exchange_rejected":
+            if row["status"] == "failed" and row["error_code"] == "not_sent_confirmed":
+                return _view(row)
+            if row["status"] == "incomplete" and row["error_code"] in {"exchange_rejected", "exchange_reconciled"}:
+                _synchronize_reconciled_receipt(pair_id, row["account_address"], request_id, row["result"])
                 return _view(row)
             if row["status"] != "unknown":
-                raise wallets.WalletError(409, "只有待核对请求可以执行交易所拒单核对")
-            legs = _deserialization_rejection_legs(row)
+                raise wallets.WalletError(409, "只有待核对的调仓可以执行恢复核对")
+            row = _with_current_receipt(row)
+            try:
+                _require_pre_send_unknown(row)
+            except wallets.WalletError:
+                pass
+            else:
+                if _receipt_exists(pair_id, row["account_address"], request_id):
+                    raise wallets.WalletError(409, "已找到该请求的执行回执，不能按未发送结案")
+                return _finish(
+                    url, request_id, "failed", "not_sent_confirmed",
+                    "已核对：未生成任何订单标识或执行回执，本次未发送订单",
+                    expected_status="unknown",
+                )
+            result = dict(row["result"] or {})
+            legs = result.get("legs")
+            if not isinstance(legs, list) or len(legs) != 2:
+                raise wallets.WalletError(409, "该请求缺少完整两腿回执，不能核对")
+            pending = [
+                leg for leg in legs
+                if isinstance(leg, dict) and leg.get("status") in {"unknown", "pending"}
+            ]
+            for leg in legs:
+                if not isinstance(leg, dict):
+                    raise wallets.WalletError(409, "该请求腿部回执不完整，不能核对")
+                if leg.get("status") in {"prepared", "not_sent"}:
+                    leg["status"] = "not_sent"
+                    leg["result"] = "原请求已停止，本腿不再执行"
+            for leg in pending:
+                cloid = leg.get("cloid")
+                if not isinstance(cloid, str) or not reconciliation.CLOID_RE.fullmatch(cloid):
+                    raise wallets.WalletError(409, "待核对腿缺少合法 cloid，不能查询原订单")
             account = row["account_address"]
             network = row["network"]
+            start_ms = max(0, int(row["created_at"].timestamp() * 1000) - 1000)
+    if not pending:
+        result["status"] = "incomplete"
+        result["reconciliation"] = {
+            "type": "known_order_results", "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _synchronize_reconciled_receipt(pair_id, account, request_id, result)
+        return _finish(
+            url, request_id, "incomplete", "exchange_reconciled",
+            "原请求各腿已有明确结果，数据库与执行器回执已结案；未重放原订单，可按最新仓位重新预览",
+            result, expected_status="unknown",
+        )
     try:
-        checks = [
-            {
-                "coin": leg["coin"],
-                "cloid": leg["cloid"],
-                "response": reconciliation.order_status(network, account, leg["cloid"]),
-            }
-            for leg in legs
-        ]
+        statuses = {
+            leg["cloid"]: reconciliation.order_status(network, account, leg["cloid"])
+            for leg in pending
+        }
+        fills = reconciliation.user_fills(
+            network, account, start_ms, int(datetime.now(timezone.utc).timestamp() * 1000),
+        )
     except reconciliation.ReconciliationError as exc:
         raise wallets.WalletError(exc.status_code, exc.detail) from exc
-    if any(check["response"]["status"] != "unknownOid" for check in checks):
-        raise wallets.WalletError(409, "交易所已找到至少一个订单，不能按未接受结案；请继续核对成交和持仓")
-    result = dict(row["result"] or {})
+    checked_orders = []
+    for leg in pending:
+        cloid = leg["cloid"]
+        status = statuses[cloid]
+        order = status.get("order") if status["status"] == "order" else None
+        if status["status"] == "order" and not isinstance(order, dict):
+            raise wallets.WalletError(409, "交易所订单回执缺少订单明细，不能结案")
+        oid = None
+        if order is not None:
+            if order.get("cloid") != cloid or type(order.get("oid")) is not int:
+                raise wallets.WalletError(409, "交易所订单身份与原请求不一致，不能结案")
+            order_status = order.get("status")
+            if order_status in {"open", "triggered"}:
+                raise wallets.WalletError(409, f"{leg['coin']} 原订单仍未终结；请先处理交易所挂单，再重新核对")
+            if order_status not in TERMINAL_ORDER_STATUSES:
+                raise wallets.WalletError(409, f"{leg['coin']} 的交易所订单状态无法识别，不能结案")
+            oid = order["oid"]
+        matched = [fill for fill in fills if fill.get("cloid") == cloid]
+        if oid is not None and any(fill.get("oid") != oid for fill in matched):
+            raise wallets.WalletError(409, f"{leg['coin']} 的成交记录与订单 ID 不一致")
+        quantity = Decimal("0")
+        notional = Decimal("0")
+        for fill in matched:
+            if fill.get("side") != ("B" if leg.get("action") == "buy" else "A"):
+                raise wallets.WalletError(409, f"{leg['coin']} 的成交方向与原请求不一致")
+            size = adjustments._decimal(str(fill.get("sz", "")), "成交数量")
+            price = adjustments._decimal(str(fill.get("px", "")), "成交价格")
+            if size <= 0 or price <= 0:
+                raise wallets.WalletError(409, f"{leg['coin']} 的成交数量或价格非法")
+            quantity += size
+            notional += size * price
+        target = adjustments._decimal(str(leg.get("order_qty", "")), "交易数量")
+        if target <= 0 or quantity > target or (order is not None and order["status"] == "filled" and quantity != target):
+            raise wallets.WalletError(409, f"{leg['coin']} 的成交记录不完整或数量异常，不能结案")
+        if order is not None and order["status"] == "canceled":
+            remaining = adjustments._decimal(str(order.get("sz", "")), "订单剩余数量")
+            original = adjustments._decimal(str(order.get("origSz", "")), "订单原始数量")
+            if original - remaining != quantity:
+                raise wallets.WalletError(409, f"{leg['coin']} 的订单数量与成交记录暂不一致，请稍后重试")
+        leg["confirmed_qty"] = adjustments._decimal_arg(quantity)
+        leg["oid"] = oid if oid is not None else (matched[0].get("oid") if matched else None)
+        leg["avg_px"] = adjustments._decimal_arg(notional / quantity) if quantity else None
+        leg["status"] = "filled" if quantity == target else "partially_filled" if quantity else "rejected"
+        leg["result"] = (
+            "交易所核对：全部成交" if quantity == target
+            else "交易所核对：部分成交，IOC 剩余数量已终结" if quantity
+            else "交易所核对：无成交，订单已终结或未被接受"
+        )
+        checked_orders.append({
+            "coin": leg["coin"], "cloid": cloid, "oid": leg["oid"],
+            "status": order["status"] if order is not None else "unknownOid",
+            "confirmed_qty": leg["confirmed_qty"],
+        })
     result["status"] = "incomplete"
-    result["legs"] = [dict(leg) for leg in legs]
-    for leg in result["legs"]:
-        leg["status"] = "rejected"
-        leg["result"] = "交易所拒绝请求格式，cloid 查询为 unknownOid；订单未被接受"
     result["reconciliation"] = {
-        "type": "http_422_action_deserialization",
-        "checked_at": datetime.now(timezone.utc).isoformat(),
-        "orders": [
-            {"coin": check["coin"], "cloid": check["cloid"], "status": "unknownOid"}
-            for check in checks
-        ],
+        "type": "cloid_orders_and_fills", "checked_at": datetime.now(timezone.utc).isoformat(),
+        "orders": checked_orders,
     }
+    _synchronize_reconciled_receipt(pair_id, account, request_id, result)
     return _finish(
-        url,
-        request_id,
-        "incomplete",
-        "exchange_rejected",
-        "已完成交易所只读核对：原响应为 action 反序列化 HTTP 422，且所有 cloid 均为 unknownOid；订单未被接受，现按已知拒单结案。未取消或发送任何订单，可按最新仓位重新预览",
-        result,
-        expected_status="unknown",
+        url, request_id, "incomplete", "exchange_reconciled",
+        "已按 cloid 核对原订单终局和成交，数据库与执行器回执已同步结案；未重放、取消或发送任何订单，可按最新仓位重新预览",
+        result, expected_status="unknown",
     )
 
 

@@ -53,3 +53,50 @@ def test_order_status_rejects_unrecognized_response(monkeypatch, body: str) -> N
     monkeypatch.setattr(reconciliation.urllib.request, "build_opener", lambda _handler: Opener())
     with pytest.raises(reconciliation.ReconciliationError, match="响应非法"):
         reconciliation.order_status("mainnet", ACCOUNT, CLOID)
+
+
+def test_user_fills_posts_bounded_time_range(monkeypatch) -> None:
+    captured = []
+
+    class Opener:
+        def open(self, request, timeout):
+            captured.append(request)
+            return FakeResponse('[{"tid":1,"hash":"0xabc","time":123,"cloid":"' + CLOID + '"}]')
+
+    monkeypatch.setattr(reconciliation.urllib.request, "build_opener", lambda _handler: Opener())
+    result = reconciliation.user_fills("mainnet", ACCOUNT, 100, 200)
+    assert result[0]["tid"] == 1
+    assert json.loads(captured[0].data) == {
+        "type": "userFillsByTime", "user": ACCOUNT, "startTime": 100, "endTime": 200,
+    }
+
+
+def test_user_fills_paginates(monkeypatch) -> None:
+    requests = []
+    first = [
+        {"tid": index, "hash": f"0x{index}", "time": 100, "cloid": CLOID}
+        for index in range(2000)
+    ]
+
+    class Opener:
+        def open(self, request, timeout):
+            requests.append(json.loads(request.data))
+            return FakeResponse(json.dumps(first if len(requests) == 1 else [{
+                "tid": 2000, "hash": "0x2000", "time": 101, "cloid": CLOID,
+            }]))
+
+    monkeypatch.setattr(reconciliation.urllib.request, "build_opener", lambda _handler: Opener())
+    result = reconciliation.user_fills("mainnet", ACCOUNT, 100, 200)
+    assert len(result) == 2001
+    assert [request["startTime"] for request in requests] == [100, 101]
+
+
+@pytest.mark.parametrize("body", ['{"fills":[]}', "not-json"])
+def test_user_fills_rejects_unrecognized_response(monkeypatch, body: str) -> None:
+    class Opener:
+        def open(self, _request, timeout):
+            return FakeResponse(body)
+
+    monkeypatch.setattr(reconciliation.urllib.request, "build_opener", lambda _handler: Opener())
+    with pytest.raises(reconciliation.ReconciliationError, match="成交核对"):
+        reconciliation.user_fills("mainnet", ACCOUNT, 100, 200)

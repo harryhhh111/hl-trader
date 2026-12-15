@@ -500,7 +500,8 @@ test('调仓使用说明子页面包含操作步骤、差额示例和异常处�
   assert.match(html, /调仓结果未知/);
   assert.match(html, /0\.10%/);
   assert.match(html, /同一批量 IOC 请求/);
-  assert.match(html, /按最新实际仓位预览补差/);
+  assert.match(html, /读取最新实际仓位并生成新预览/);
   assert.match(html, /处理未完成调仓/);
-  assert.match(html, /禁止直接重试/);
+  assert.match(html, /系统会自动核对原订单和成交/);
+  assert.match(html, /原请求不会再次执行/);
 });

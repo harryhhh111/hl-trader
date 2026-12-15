@@ -7,7 +7,7 @@ async function open(page) {
   await page.getByRole("button", { name: "登录", exact: true }).click();
   await expect(page).toHaveURL(/\/hyperliquid$/);
   await page.goto("/hyperliquid/pairs/nbis-crwv");
-  await page.getByRole("button", { name: "调整仓位", exact: true }).click();
+  await page.getByRole("button", { name: /^(调整仓位|处理未完成调仓)$/ }).click();
   return page.getByRole("dialog", { name: "调整两腿仓位", exact: true });
 }
 
@@ -105,7 +105,7 @@ test("打开弹框恢复已有执行请求，只查询原请求不重新提交",
   expect(lookups).toBeGreaterThanOrEqual(2); expect(writes).toBe(0);
 });
 
-test("发送前结果未知可核对未发送、解除阻塞并重新预览", async ({ page }) => {
+test("发送前结果未知自动核对并直接生成新预览", async ({ page }) => {
   const requestId = "00000000-0000-4000-8000-000000000004";
   let activeExecution = { request_id: requestId, status: "unknown" };
   let resolved = false;
@@ -116,7 +116,7 @@ test("发送前结果未知可核对未发送、解除阻塞并重新预览", as
     active_execution: activeExecution,
   }));
   await page.route("**/api/v1/hyperliquid/pairs/nbis-crwv/adjustments/managed-executions/**", route => {
-    if (route.request().method() === "POST" && route.request().url().endsWith("/resolve-not-sent")) {
+    if (route.request().method() === "POST" && route.request().url().endsWith("/reconcile")) {
       resolved = true;
       activeExecution = null;
       return reply(route, managedReport({ request_id: requestId }, {
@@ -134,21 +134,18 @@ test("发送前结果未知可核对未发送、解除阻塞并重新预览", as
   });
 
   const dialog = await open(page);
-  await expect(dialog.getByText("调仓结果未知", { exact: true })).toBeVisible();
-  await dialog.getByRole("button", { name: "核对未发送并解除阻塞" }).click();
-  await expect(dialog.getByText("托管调仓未执行", { exact: true })).toBeVisible();
-  await dialog.getByRole("button", { name: "预览调仓差额" }).click();
   await expect(dialog.getByText("调仓预览（未下单）", { exact: true })).toBeVisible();
   expect(resolved).toBe(true);
 });
 
 
-test("带 cloid 的明确格式拒单可向交易所核对、解除阻塞并重新预览", async ({ page }) => {
+test("明确拒单自动核对、重新预览并允许新执行", async ({ page }) => {
   const requestId = "00000000-0000-4000-8000-000000000006";
   let activeExecution = { request_id: requestId, status: "unknown" };
   let resolved = false;
   let reconciliations = 0;
   let previews = 0;
+  let executions = 0;
   await page.route("**/api/v1/hyperliquid/pairs/nbis-crwv/api-wallet?*", route => reply(route, {
     configured: true, network: "mainnet", pair_id: "nbis-crwv",
     account_address: "0x0000000000000000000000000000000000000043",
@@ -156,7 +153,7 @@ test("带 cloid 的明确格式拒单可向交易所核对、解除阻塞并重�
     active_execution: activeExecution,
   }));
   await page.route("**/api/v1/hyperliquid/pairs/nbis-crwv/adjustments/managed-executions/**", route => {
-    if (route.request().method() === "POST" && route.request().url().endsWith("/reconcile-rejection")) {
+    if (route.request().method() === "POST" && route.request().url().endsWith("/reconcile")) {
       reconciliations += 1;
       resolved = true;
       activeExecution = null;
@@ -183,15 +180,21 @@ test("带 cloid 的明确格式拒单可向交易所核对、解除阻塞并重�
     previews += 1;
     return reply(route, managedReport(route.request().postDataJSON()));
   });
+  await page.route("**/api/v1/hyperliquid/pairs/nbis-crwv/adjustments/managed-execute", route => {
+    executions += 1;
+    return reply(route, managedReport(route.request().postDataJSON(), {
+      status: "succeeded", managed_status: "succeeded",
+    }));
+  });
 
   const dialog = await open(page);
-  await expect(dialog.getByText("调仓结果未知", { exact: true })).toBeVisible();
-  await dialog.getByRole("button", { name: "核对交易所拒单并解除阻塞" }).click();
-  await expect(dialog.getByText("调仓未完成", { exact: true })).toBeVisible();
-  await dialog.getByRole("button", { name: "按最新盘口重新预览" }).click();
   await expect(dialog.getByText("调仓预览（未下单）", { exact: true })).toBeVisible();
+  await dialog.getByLabel("确认基准目标金额", { exact: true }).fill("2000");
+  await dialog.getByRole("button", { name: "使用托管钱包下单", exact: true }).click();
+  await expect(dialog.getByText("调仓已完成", { exact: true })).toBeVisible();
   expect(reconciliations).toBe(1);
   expect(previews).toBe(1);
+  expect(executions).toBe(1);
 });
 
 
@@ -236,7 +239,7 @@ test("单腿成交后关闭及刷新页面仍保留处理入口，并按最新�
   await dialog.getByRole("button", { name: "预览调仓差额" }).click();
   await dialog.getByLabel("确认基准目标金额", { exact: true }).fill("2000");
   await dialog.getByRole("button", { name: "使用托管钱包下单" }).click();
-  await expect(dialog.getByText("已有成交但调仓未完成，需要处理剩余仓位", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("上次已有成交，将按最新仓位计算差额", { exact: true })).toBeVisible();
   await expect(dialog.getByLabel("订单核对标识")).toContainText("12345");
   await dialog.getByRole("button", { name: "关闭弹窗" }).click();
   await expect(page.getByText("上次调仓已有成交但未完成，点击查看处理流程", { exact: true })).toBeVisible();
@@ -245,37 +248,73 @@ test("单腿成交后关闭及刷新页面仍保留处理入口，并按最新�
   await expect(page.getByText("有未完成调仓，点击查看处理流程", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "处理未完成调仓", exact: true }).click();
   dialog = page.getByRole("dialog", { name: "调整两腿仓位", exact: true });
-  await dialog.getByRole("button", { name: "按最新仓位预览补差", exact: true }).click();
+  await dialog.getByRole("button", { name: "继续调仓", exact: true }).click();
   await expect(dialog.getByText("调仓预览（未下单）", { exact: true })).toBeVisible();
   expect(previews).toBe(2);
 });
 
-test("已有订单标识的未知请求提供只读核对步骤且不允许直接重发", async ({ page }) => {
+test("普通超时自动核对并按最新仓位生成新预览", async ({ page }) => {
   const requestId = "00000000-0000-4000-8000-000000000005";
   await mockManagedWallet(page, { activeExecution: { request_id: requestId, status: "unknown" } });
-  let lookups = 0;
+  let reconciliations = 0;
   let previews = 0;
   await page.route("**/api/v1/hyperliquid/pairs/nbis-crwv/adjustments/managed-preview", route => {
     previews += 1;
-    return route.abort();
+    return reply(route, managedReport(route.request().postDataJSON()));
   });
-  await page.route("**/api/v1/hyperliquid/pairs/nbis-crwv/adjustments/managed-executions/*", route => {
-    lookups += 1;
+  await page.route("**/api/v1/hyperliquid/pairs/nbis-crwv/adjustments/managed-executions/**", route => {
+    if (route.request().method() === "POST" && route.request().url().endsWith("/reconcile")) {
+      reconciliations += 1;
+      return reply(route, managedReport({ request_id: requestId }, {
+        status: "incomplete", managed_status: "incomplete", error_code: "exchange_reconciled",
+      }));
+    }
     const result = managedReport({ request_id: requestId }, {
       status: "unknown", managed_status: "unknown", action_id: `adjust-0x${"c".repeat(32)}`,
       error_code: "execution_unresolved",
     });
     result.legs[0] = {
-      ...result.legs[0], status: "unknown", cloid: `0x${"c".repeat(64)}`, oid: 67890,
+      ...result.legs[0], status: "unknown", cloid: `0x${"c".repeat(32)}`, oid: 67890,
       result: "响应超时",
     };
     return reply(route, result);
   });
   const dialog = await open(page);
-  await expect(dialog.getByText("该请求已有动作或订单标识，不能直接重新下单。", { exact: true })).toBeVisible();
-  await expect(dialog.getByLabel("订单核对标识")).toContainText("67890");
-  await dialog.getByRole("button", { name: "重新读取原请求", exact: true }).click();
-  await expect(dialog.getByRole("button", { name: "重新读取原请求", exact: true })).toBeVisible();
-  expect(lookups).toBe(2);
-  expect(previews).toBe(0);
+  await expect(dialog.getByText("调仓预览（未下单）", { exact: true })).toBeVisible();
+  expect(reconciliations).toBe(1);
+  expect(previews).toBe(1);
+});
+
+
+test("自动核对失败不循环请求，手动重试成功后继续调仓", async ({ page }) => {
+  const requestId = "00000000-0000-4000-8000-000000000007";
+  await mockManagedWallet(page, { activeExecution: { request_id: requestId, status: "unknown" } });
+  let reconciliations = 0;
+  let previews = 0;
+  await page.route("**/api/v1/hyperliquid/pairs/nbis-crwv/adjustments/managed-preview", route => {
+    previews += 1;
+    return reply(route, managedReport(route.request().postDataJSON()));
+  });
+  await page.route("**/api/v1/hyperliquid/pairs/nbis-crwv/adjustments/managed-executions/**", route => {
+    if (route.request().method() === "POST" && route.request().url().endsWith("/reconcile")) {
+      reconciliations += 1;
+      if (reconciliations === 1) {
+        return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ detail: "交易所查询暂不可用" }) });
+      }
+      return reply(route, managedReport({ request_id: requestId }, {
+        status: "incomplete", managed_status: "incomplete", error_code: "exchange_reconciled",
+      }));
+    }
+    return reply(route, managedReport({ request_id: requestId }, {
+      status: "unknown", managed_status: "unknown", error_code: "execution_unresolved",
+    }));
+  });
+  const dialog = await open(page);
+  await expect(dialog.getByText("交易所查询暂不可用", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "重试核对并继续调仓", exact: true })).toBeVisible();
+  expect(reconciliations).toBe(1);
+  await dialog.getByRole("button", { name: "重试核对并继续调仓", exact: true }).click();
+  await expect(dialog.getByText("调仓预览（未下单）", { exact: true })).toBeVisible();
+  expect(reconciliations).toBe(2);
+  expect(previews).toBe(1);
 });

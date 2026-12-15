@@ -5,6 +5,7 @@ import json
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import psycopg2
 import pytest
@@ -88,9 +89,28 @@ def rejection_report(revision: str, request_id: str) -> dict:
             cloid=f"0x{chr(ord('a') + index) * 32}",
             oid=None,
             confirmed_qty="0",
+            action="buy" if index == 0 else "sell",
+            order_qty="1",
             result="结果未知: HTTP 422 Unprocessable Entity body=Failed to deserialize the JSON body into the target type: action: Invalid number of decimals",
         )
     return value
+
+
+def timeout_report(revision: str, request_id: str) -> dict:
+    value = rejection_report(revision, request_id)
+    for index, leg in enumerate(value["legs"]):
+        leg.update(
+            action="buy" if index == 0 else "sell", order_qty="1", result="响应超时",
+        )
+    return value
+
+
+def write_current_receipt(tmp_path, value: dict) -> Path:
+    directory = tmp_path / "state" / "nbis-crwv" / ADDRESS_LOWER
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "adjust-state.json"
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return path
 
 
 def preview(ready, request_id: str) -> dict:
@@ -198,10 +218,10 @@ def test_unknown_blocks_new_execution_and_wallet_mutation(ready, monkeypatch, tm
     with pytest.raises(wallets.WalletError, match="执行中或待核对"):
         preview(ready, str(uuid.uuid4()))
 
-    resolved = managed.resolve_not_sent(ready.runtime_url, "nbis-crwv", request_id)
+    resolved = managed.reconcile_execution(ready.runtime_url, "nbis-crwv", request_id)
     assert resolved["managed_status"] == "failed"
     assert resolved["error_code"] == "not_sent_confirmed"
-    assert managed.resolve_not_sent(ready.runtime_url, "nbis-crwv", request_id) == resolved
+    assert managed.reconcile_execution(ready.runtime_url, "nbis-crwv", request_id) == resolved
     assert preview(ready, str(uuid.uuid4()))["managed_status"] == "previewed"
 
 
@@ -219,18 +239,20 @@ def test_resolve_not_sent_refuses_execution_receipt(ready, monkeypatch, tmp_path
     directory.mkdir(parents=True)
     (directory / "adjust-state.json").write_text(json.dumps({"request_id": request_id}), encoding="utf-8")
     with pytest.raises(wallets.WalletError, match="执行回执"):
-        managed.resolve_not_sent(ready.runtime_url, "nbis-crwv", request_id)
+        managed.reconcile_execution(ready.runtime_url, "nbis-crwv", request_id)
 
 
-def test_resolve_not_sent_refuses_action_id(ready, monkeypatch, tmp_path) -> None:
+def test_unknown_action_without_order_identifiers_allows_fresh_preview(ready, monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("HL_APP_EXECUTION_STATE_DIR", str(tmp_path / "state"))
     request_id = str(uuid.uuid4())
     monkeypatch.setattr(managed.adjustments, "preview", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], request_id, "preview"))
     preview(ready, request_id)
     monkeypatch.setattr(managed.adjustments, "_invoke", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], request_id, "unknown"))
     assert execute(ready, request_id)["managed_status"] == "unknown"
-    with pytest.raises(wallets.WalletError, match="动作 ID"):
-        managed.resolve_not_sent(ready.runtime_url, "nbis-crwv", request_id)
+    resolved = managed.reconcile_execution(ready.runtime_url, "nbis-crwv", request_id)
+    assert resolved["managed_status"] == "incomplete"
+    assert all(leg["status"] == "not_sent" for leg in resolved["legs"])
+    assert preview(ready, str(uuid.uuid4()))["managed_status"] == "previewed"
 
 
 def test_deserialization_rejection_reconciles_and_allows_fresh_preview(ready, monkeypatch, tmp_path) -> None:
@@ -243,6 +265,8 @@ def test_deserialization_rejection_reconciles_and_allows_fresh_preview(ready, mo
         lambda *_args, **_kwargs: rejection_report(pairs.load_pairs()[0], request_id),
     )
     assert execute(ready, request_id)["managed_status"] == "unknown"
+    receipt = rejection_report(pairs.load_pairs()[0], request_id)
+    receipt_path = write_current_receipt(tmp_path, receipt)
     calls = []
 
     def status(network, account, cloid):
@@ -250,14 +274,29 @@ def test_deserialization_rejection_reconciles_and_allows_fresh_preview(ready, mo
         return {"status": "unknownOid"}
 
     monkeypatch.setattr(managed.reconciliation, "order_status", status)
-    resolved = managed.resolve_deserialization_rejection(ready.runtime_url, "nbis-crwv", request_id)
+    monkeypatch.setattr(managed.reconciliation, "user_fills", lambda *_args: [])
+    resolved = managed.reconcile_execution(ready.runtime_url, "nbis-crwv", request_id)
     assert resolved["managed_status"] == "incomplete"
-    assert resolved["error_code"] == "exchange_rejected"
+    assert resolved["error_code"] == "exchange_reconciled"
     assert all(leg["status"] == "rejected" for leg in resolved["legs"])
+    reconciled_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert reconciled_receipt["status"] == "incomplete"
+    assert all(leg["status"] == "rejected" for leg in reconciled_receipt["legs"])
     assert len(calls) == 2
-    assert managed.resolve_deserialization_rejection(ready.runtime_url, "nbis-crwv", request_id) == resolved
+    assert managed.reconcile_execution(ready.runtime_url, "nbis-crwv", request_id) == resolved
     assert len(calls) == 2
-    assert preview(ready, str(uuid.uuid4()))["managed_status"] == "previewed"
+
+    write_current_receipt(tmp_path, receipt)
+    second = str(uuid.uuid4())
+    assert preview(ready, second)["managed_status"] == "previewed"
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["status"] == "incomplete"
+
+    def invoke_next(*_args, **_kwargs):
+        assert json.loads(receipt_path.read_text(encoding="utf-8"))["status"] == "incomplete"
+        return report(pairs.load_pairs()[0], second)
+
+    monkeypatch.setattr(managed.adjustments, "_invoke", invoke_next)
+    assert execute(ready, second)["managed_status"] == "succeeded"
 
 
 def test_reconciliation_refuses_known_order_and_keeps_lock(ready, monkeypatch, tmp_path) -> None:
@@ -274,11 +313,110 @@ def test_reconciliation_refuses_known_order_and_keeps_lock(ready, monkeypatch, t
         managed.reconciliation, "order_status",
         lambda _network, _account, cloid: {"status": "order" if cloid.endswith("a" * 32) else "unknownOid"},
     )
-    with pytest.raises(wallets.WalletError, match="已找到至少一个订单"):
-        managed.resolve_deserialization_rejection(ready.runtime_url, "nbis-crwv", request_id)
+    with pytest.raises(wallets.WalletError, match="缺少订单明细"):
+        managed.reconcile_execution(ready.runtime_url, "nbis-crwv", request_id)
     assert managed.get_managed_execution(ready.runtime_url, "nbis-crwv", request_id)["managed_status"] == "unknown"
     with pytest.raises(wallets.WalletError, match="执行中或待核对"):
         preview(ready, str(uuid.uuid4()))
+
+
+def test_unknown_orders_reconcile_fills_and_allow_fresh_execution(ready, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HL_APP_EXECUTION_STATE_DIR", str(tmp_path / "state"))
+    request_id = str(uuid.uuid4())
+    monkeypatch.setattr(managed.adjustments, "preview", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], request_id, "preview"))
+    preview(ready, request_id)
+    monkeypatch.setattr(
+        managed.adjustments, "_invoke",
+        lambda *_args, **_kwargs: timeout_report(pairs.load_pairs()[0], request_id),
+    )
+    assert execute(ready, request_id)["managed_status"] == "unknown"
+    unknown_receipt = timeout_report(pairs.load_pairs()[0], request_id)
+    receipt_path = write_current_receipt(tmp_path, unknown_receipt)
+    statuses = {
+        "0x" + "a" * 32: {"status": "order", "order": {
+            "status": "filled", "cloid": "0x" + "a" * 32, "oid": 101,
+        }},
+        "0x" + "b" * 32: {"status": "order", "order": {
+            "status": "canceled", "cloid": "0x" + "b" * 32, "oid": 102, "sz": "1", "origSz": "1",
+        }},
+    }
+    monkeypatch.setattr(managed.reconciliation, "order_status", lambda _network, _account, cloid: statuses[cloid])
+    monkeypatch.setattr(managed.reconciliation, "user_fills", lambda *_args: [{
+        "cloid": "0x" + "a" * 32, "oid": 101, "side": "B", "sz": "1", "px": "10", "time": 1,
+    }])
+    resolved = managed.reconcile_execution(ready.runtime_url, "nbis-crwv", request_id)
+    assert resolved["managed_status"] == "incomplete"
+    assert resolved["error_code"] == "exchange_reconciled"
+    assert [leg["status"] for leg in resolved["legs"]] == ["filled", "rejected"]
+    assert resolved["legs"][0]["confirmed_qty"] == "1"
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["status"] == "incomplete"
+
+    second = str(uuid.uuid4())
+    preview(ready, second)
+    monkeypatch.setattr(
+        managed.adjustments, "_invoke", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], second),
+    )
+    assert execute(ready, second)["managed_status"] == "succeeded"
+
+
+def test_unknown_oid_and_empty_fills_reconcile_as_not_accepted(ready, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HL_APP_EXECUTION_STATE_DIR", str(tmp_path / "state"))
+    request_id = str(uuid.uuid4())
+    monkeypatch.setattr(managed.adjustments, "preview", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], request_id, "preview"))
+    preview(ready, request_id)
+    monkeypatch.setattr(
+        managed.adjustments, "_invoke",
+        lambda *_args, **_kwargs: timeout_report(pairs.load_pairs()[0], request_id),
+    )
+    execute(ready, request_id)
+    monkeypatch.setattr(managed.reconciliation, "order_status", lambda *_args: {"status": "unknownOid"})
+    monkeypatch.setattr(managed.reconciliation, "user_fills", lambda *_args: [])
+    resolved = managed.reconcile_execution(ready.runtime_url, "nbis-crwv", request_id)
+    assert resolved["managed_status"] == "incomplete"
+    assert all(leg["status"] == "rejected" and leg["confirmed_qty"] == "0" for leg in resolved["legs"])
+    assert preview(ready, str(uuid.uuid4()))["managed_status"] == "previewed"
+
+
+def test_open_unknown_order_keeps_lock_without_replaying(ready, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HL_APP_EXECUTION_STATE_DIR", str(tmp_path / "state"))
+    request_id = str(uuid.uuid4())
+    monkeypatch.setattr(managed.adjustments, "preview", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], request_id, "preview"))
+    preview(ready, request_id)
+    monkeypatch.setattr(
+        managed.adjustments, "_invoke",
+        lambda *_args, **_kwargs: timeout_report(pairs.load_pairs()[0], request_id),
+    )
+    execute(ready, request_id)
+    monkeypatch.setattr(managed.reconciliation, "order_status", lambda _network, _account, cloid: {
+        "status": "order", "order": {"status": "open" if cloid.endswith("a" * 32) else "canceled", "cloid": cloid, "oid": 101},
+    })
+    monkeypatch.setattr(managed.reconciliation, "user_fills", lambda *_args: [])
+    with pytest.raises(wallets.WalletError, match="仍未终结"):
+        managed.reconcile_execution(ready.runtime_url, "nbis-crwv", request_id)
+    assert managed.get_managed_execution(ready.runtime_url, "nbis-crwv", request_id)["managed_status"] == "unknown"
+    with pytest.raises(wallets.WalletError, match="执行中或待核对"):
+        preview(ready, str(uuid.uuid4()))
+
+
+def test_unknown_request_restores_order_identity_from_receipt(ready, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HL_APP_EXECUTION_STATE_DIR", str(tmp_path / "state"))
+    request_id = str(uuid.uuid4())
+    monkeypatch.setattr(managed.adjustments, "preview", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], request_id, "preview"))
+    preview(ready, request_id)
+    monkeypatch.setattr(
+        managed.adjustments, "_invoke",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(managed.adjustments.AdjustmentError(503, "响应超时")),
+    )
+    execute(ready, request_id)
+    write_current_receipt(tmp_path, timeout_report(pairs.load_pairs()[0], request_id))
+    restored = managed.get_managed_execution(ready.runtime_url, "nbis-crwv", request_id)
+    assert restored["action_id"] == ACTION_ID
+    assert all(leg["status"] == "unknown" and leg["cloid"] for leg in restored["legs"])
+    monkeypatch.setattr(managed.reconciliation, "order_status", lambda *_args: {"status": "unknownOid"})
+    monkeypatch.setattr(managed.reconciliation, "user_fills", lambda *_args: [])
+    resolved = managed.reconcile_execution(ready.runtime_url, "nbis-crwv", request_id)
+    assert resolved["managed_status"] == "incomplete"
+    assert preview(ready, str(uuid.uuid4()))["managed_status"] == "previewed"
 
 
 def test_wallet_restores_latest_incomplete_until_success(ready, monkeypatch, tmp_path) -> None:
