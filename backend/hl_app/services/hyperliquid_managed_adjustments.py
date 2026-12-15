@@ -33,7 +33,7 @@ def _request_id(value: str) -> str:
 
 def _payload_hash(
     descriptor: dict, account: str, target: Decimal, config_revision: str, wallet_version: int,
-    leg_indices: list[int], max_slippage_bps: int = 5,
+    leg_indices: list[int], max_slippage_bps: int = 10,
 ) -> str:
     body = {
         "network": descriptor["network"],
@@ -112,8 +112,16 @@ def _require_pre_send_unknown(row: dict) -> None:
     if not isinstance(legs, list) or len(legs) != 2:
         raise wallets.WalletError(409, "该请求缺少完整的两腿预览，不能按未发送解除")
     for leg in legs:
-        if not isinstance(leg, dict) or leg.get("status") not in {"prepared", "not_sent"}:
+        if not isinstance(leg, dict):
+            raise wallets.WalletError(409, "该请求腿部状态不完整，不能按未发送解除")
+        status = leg.get("status")
+        if status not in {"prepared", "not_sent", "not_required"}:
             raise wallets.WalletError(409, "该请求已进入订单执行阶段，不能按未发送解除")
+        if status == "not_required" and (
+            leg.get("action") != "none"
+            or adjustments._decimal(str(leg.get("order_qty", "")), "交易数量") != Decimal("0")
+        ):
+            raise wallets.WalletError(409, "无需交易腿的动作或数量异常，不能按未发送解除")
         if any(leg.get(key) is not None for key in ("cloid", "nonce", "oid")):
             raise wallets.WalletError(409, "该请求已有订单标识，不能按未发送解除；请按订单回执人工核对")
         if adjustments._decimal(str(leg.get("confirmed_qty", "")), "成交数量") != Decimal("0"):
@@ -148,7 +156,7 @@ def preview_managed(
     wallet_version: int,
     session: SessionInfo,
     leg_indices: list[int] | None = None,
-    max_slippage_bps: int = 5,
+    max_slippage_bps: int = 10,
     target_leg_weights: list[str] | None = None,
 ) -> dict:
     max_slippage_bps = adjustments._slippage(max_slippage_bps)
@@ -278,7 +286,7 @@ def execute_managed(
     wallet_version: int,
     session: SessionInfo,
     leg_indices: list[int] | None = None,
-    max_slippage_bps: int = 5,
+    max_slippage_bps: int = 10,
     target_leg_weights: list[str] | None = None,
 ) -> tuple[dict, int]:
     max_slippage_bps = adjustments._slippage(max_slippage_bps)

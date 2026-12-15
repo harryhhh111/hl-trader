@@ -21,7 +21,7 @@ impl LimitMarket for TradeMarket {
     }
 }
 
-pub const DEFAULT_SLIPPAGE_BPS: u32 = 5;
+pub const DEFAULT_SLIPPAGE_BPS: u32 = 10;
 pub const MAX_SLIPPAGE_BPS: u32 = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

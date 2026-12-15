@@ -169,7 +169,7 @@ def _invoke(
 
 def _base_argv(
     descriptor: dict, account: str, target: Decimal, command: str,
-    leg_indices: list[int] | None = None, max_slippage_bps: int = 5,
+    leg_indices: list[int] | None = None, max_slippage_bps: int = 10,
 ) -> list[str]:
     binary = os.environ.get("HL_APP_TRADER_BIN", "").strip()
     config = os.environ.get("HL_APP_PAIRS_CONFIG", "").strip()
@@ -200,7 +200,7 @@ def _state_dir() -> str:
 def _run(
     descriptor: dict, account: str, target: Decimal, execute: bool,
     leg_indices: list[int] | None = None,
-    max_slippage_bps: int = 5,
+    max_slippage_bps: int = 10,
 ) -> dict:
     selected = _leg_indices(leg_indices)
     argv = _base_argv(descriptor, account, target, "adjust", selected, max_slippage_bps)
@@ -217,7 +217,7 @@ def _run(
 def preview(
     url: str, pair_id: str, account_address: str, config_revision: str, target_notional: str,
     owner_account_id: int | None = None, leg_indices: list[int] | None = None,
-    max_slippage_bps: int = 5,
+    max_slippage_bps: int = 10,
     target_leg_weights: list[str] | None = None,
 ) -> dict:
     max_slippage_bps = _slippage(max_slippage_bps)
@@ -246,7 +246,7 @@ def execute(
     confirmation: str,
     owner_account_id: int | None = None,
     leg_indices: list[int] | None = None,
-    max_slippage_bps: int = 5,
+    max_slippage_bps: int = 10,
     target_leg_weights: list[str] | None = None,
 ) -> dict:
     max_slippage_bps = _slippage(max_slippage_bps)
@@ -282,7 +282,7 @@ def prepare_browser(
     expected_signer: str,
     owner_account_id: int | None = None,
     leg_indices: list[int] | None = None,
-    max_slippage_bps: int = 5,
+    max_slippage_bps: int = 10,
     target_leg_weights: list[str] | None = None,
 ) -> dict:
     max_slippage_bps = _slippage(max_slippage_bps)
@@ -337,7 +337,7 @@ def submit_browser(
     signatures: list[dict],
     owner_account_id: int | None = None,
     leg_indices: list[int] | None = None,
-    max_slippage_bps: int = 5,
+    max_slippage_bps: int = 10,
     target_leg_weights: list[str] | None = None,
 ) -> dict:
     max_slippage_bps = _slippage(max_slippage_bps)

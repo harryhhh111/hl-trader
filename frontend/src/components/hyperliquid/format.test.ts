@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { plainDiagnostic, positionLegsLabel, significantDigits, slippageLabel } from './format.ts';
+import { formatUsd, plainDiagnostic, positionLegsLabel, significantDigits, slippageLabel } from './format.ts';
 import type { HlV2Position } from '../../lib/types/hyperliquid';
 
 test('账户权益异常 → 白话', () => {
@@ -22,6 +22,15 @@ test('比价数值保留五位有效数字并处理缺省值', () => {
   assert.equal(significantDigits('8'), '8.0000');
   assert.equal(significantDigits(null), '—');
   assert.equal(significantDigits('not-a-number'), '—');
+});
+
+test('美元金额使用千分位和两位小数，净额可显式带方向', () => {
+  assert.equal(formatUsd('2946.352'), '2,946.35 USD');
+  assert.equal(formatUsd('-946.352', true), '-946.35 USD');
+  assert.equal(formatUsd('1000', true), '+1,000.00 USD');
+  assert.equal(formatUsd('-0.004', true), '0.00 USD');
+  assert.equal(formatUsd(null), '—');
+  assert.equal(formatUsd('not-a-number'), '—');
 });
 
 test('未配置解锁锚点 → 白话', () => {

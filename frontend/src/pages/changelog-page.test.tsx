@@ -12,6 +12,10 @@ import { ChangelogPage } from './changelog-page';
 test('更新日志按日期倒序展示功能、体验和安全改动', () => {
   const html = renderToString(<ChangelogPage />);
   assert.match(html, /更新日志/);
+  assert.match(html, /2026-12-15/);
+  assert.match(html, /两腿同批提交与失败恢复/);
+  assert.match(html, /0.10%/);
+  assert.match(html, /按最新仓位预览补差/);
   assert.match(html, /2026-12-09/);
   assert.match(html, /基金敞口与共享市场保护/);
   assert.match(html, /原生 BTC 永续与 UBTC 现货/);
@@ -54,6 +58,7 @@ test('更新日志按日期倒序展示功能、体验和安全改动', () => {
   assert.match(html, /体验优化/);
   assert.match(html, /安全/);
   const releaseDates = [
+    '2026-12-15',
     '2026-12-09',
     '2026-12-07',
     '2026-12-01',

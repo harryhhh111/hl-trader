@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::dashboard::config::{self, DashboardPair};
 use crate::execution_price::{self, DepthCheck};
 use crate::hyperliquid::{
-    AccountView, Adapter, AdapterError, BboView, FillView, PlaceOutcome, TradeMarket, cloid_hex,
-    parse_cloid,
+    AccountView, Adapter, AdapterError, BboView, FillView, OrderIntent, PlaceOutcome, TradeMarket,
+    cloid_hex, parse_cloid,
 };
-use crate::pair::{self, LegResult, LegSend, send_leg};
+use crate::pair::{self, LegResult};
 use crate::write_lock::WriteLock;
 
 #[derive(Debug, thiserror::Error)]
@@ -814,6 +814,37 @@ fn save_after_write(store: &AdjustStore, report: &AdjustmentReport) -> Result<()
     })
 }
 
+fn apply_leg_result(leg: &mut AdjustmentLeg, result: LegResult) {
+    match result {
+        LegResult::Filled { oid, qty, avg_px } => {
+            leg.status = AdjustmentLegStatus::Filled;
+            leg.confirmed_qty = qty;
+            leg.avg_px = Some(avg_px);
+            let (pct, usd) = fill_slippage(leg.mid_px, avg_px, qty, leg.action == "buy");
+            (leg.slippage_pct, leg.slippage_usd) = (Some(pct), Some(usd));
+            leg.oid = Some(oid);
+            leg.result = Some("全部成交".into());
+        }
+        LegResult::PartFilled { oid, qty, avg_px } => {
+            leg.status = AdjustmentLegStatus::PartiallyFilled;
+            leg.confirmed_qty = qty;
+            leg.avg_px = Some(avg_px);
+            let (pct, usd) = fill_slippage(leg.mid_px, avg_px, qty, leg.action == "buy");
+            (leg.slippage_pct, leg.slippage_usd) = (Some(pct), Some(usd));
+            leg.oid = Some(oid);
+            leg.result = Some("部分成交，剩余 IOC 数量已终结".into());
+        }
+        LegResult::Rejected(message) => {
+            leg.status = AdjustmentLegStatus::Rejected;
+            leg.result = Some(message);
+        }
+        LegResult::Unknown(message) => {
+            leg.status = AdjustmentLegStatus::Unknown;
+            leg.result = Some(message);
+        }
+    }
+}
+
 pub async fn run_adjust(
     adapter: &Adapter,
     signer: Option<&PrivateKeySigner>,
@@ -882,119 +913,138 @@ pub async fn run_adjust(
             .filter(|(_, leg)| !leg.reduces_exposure() && leg.order_qty > Decimal::ZERO)
             .map(|(index, _)| index),
     );
-    for index in order_indices {
-        if !report.legs[index].reduces_exposure()
-            && let Err(error) =
-                crate::preflight::guard_increase(adapter, request, &report.legs).await
-        {
-            finish_known(&mut report, error.to_string());
-            save_after_write(&store, &report)?;
-            return Ok(report);
-        }
-        if let Err(error) = ensure_config_unchanged(request) {
-            finish_known(&mut report, error.to_string());
-            save_after_write(&store, &report)?;
-            return Ok(report);
-        }
-        let latest = match latest_depth(adapter, &report.legs[index]).await {
+    if let Err(error) = ensure_config_unchanged(request) {
+        finish_known(&mut report, error.to_string());
+        save_after_write(&store, &report)?;
+        return Ok(report);
+    }
+    if let Err(error) = crate::preflight::guard_increase(adapter, request, &report.legs).await {
+        finish_known(&mut report, error.to_string());
+        save_after_write(&store, &report)?;
+        return Ok(report);
+    }
+    for index in &order_indices {
+        let latest = match latest_depth(adapter, &report.legs[*index]).await {
             Ok(price) => price,
             Err(error) => {
-                report.legs[index].depth = None;
+                report.legs[*index].depth = None;
                 return stop_before_send(
                     &store,
                     report,
-                    format!("{} 发送前刷新盘口失败: {error}", plan.markets[index].coin()),
+                    format!(
+                        "{} 发送前刷新盘口失败，已取消本次两腿提交: {error}",
+                        plan.markets[*index].coin()
+                    ),
                 );
             }
         };
-        report.legs[index].depth = Some(latest);
-        if report.legs[index].order_qty * report.legs[index].protect_px < Decimal::TEN {
+        report.legs[*index].depth = Some(latest);
+        if report.legs[*index].order_qty * report.legs[*index].protect_px < Decimal::TEN {
             return stop_before_send(
                 &store,
                 report,
                 format!(
-                    "{} 按发送前保护价计算低于最小下单名义 10 USD，订单未发送",
-                    plan.markets[index].coin()
+                    "{} 按发送前保护价计算低于最小下单名义 10 USD，已取消本次两腿提交",
+                    plan.markets[*index].coin()
                 ),
             );
         }
-        report.status = AdjustmentStatus::Executing;
-        report.legs[index].status = AdjustmentLegStatus::Pending;
-        store.save(&report)?;
+    }
+
+    report.status = AdjustmentStatus::Executing;
+    report
+        .diagnostics
+        .push("本次 IOC 订单在同一批量请求中提交；批量不代表原子成交，结果逐腿核对".into());
+    let mut intents = Vec::with_capacity(order_indices.len());
+    for index in &order_indices {
+        let leg = &mut report.legs[*index];
         let cloid = parse_cloid(
-            report.legs[index]
-                .cloid
+            leg.cloid
                 .as_deref()
                 .ok_or_else(|| AdjustError::State("待执行腿缺少 cloid".into()))?,
         )
         .map_err(AdjustError::State)?;
-        let result = send_leg(
-            adapter,
-            signer,
-            &LegSend {
-                market: &plan.markets[index],
-                buy: report.legs[index].action == "buy",
-                qty: report.legs[index].order_qty,
-                protect_px: report.legs[index].protect_px,
-                reduce_only: report.legs[index].reduce_only,
-                cloid,
-            },
-        )
-        .await;
-        let (stop, unknown, coin, detail) = {
-            let leg = &mut report.legs[index];
-            let stop = match result {
-                LegResult::Filled { oid, qty, avg_px } => {
-                    leg.status = AdjustmentLegStatus::Filled;
-                    leg.confirmed_qty = qty;
-                    leg.avg_px = Some(avg_px);
-                    let (pct, usd) = fill_slippage(leg.mid_px, avg_px, qty, leg.action == "buy");
-                    (leg.slippage_pct, leg.slippage_usd) = (Some(pct), Some(usd));
-                    leg.oid = Some(oid);
-                    leg.result = Some("全部成交".into());
-                    false
-                }
-                LegResult::PartFilled { oid, qty, avg_px } => {
-                    leg.status = AdjustmentLegStatus::PartiallyFilled;
-                    leg.confirmed_qty = qty;
-                    leg.avg_px = Some(avg_px);
-                    let (pct, usd) = fill_slippage(leg.mid_px, avg_px, qty, leg.action == "buy");
-                    (leg.slippage_pct, leg.slippage_usd) = (Some(pct), Some(usd));
-                    leg.oid = Some(oid);
-                    leg.result = Some("部分成交，剩余 IOC 数量已终结".into());
-                    true
-                }
-                LegResult::Rejected(message) => {
+        leg.status = AdjustmentLegStatus::Pending;
+        intents.push(OrderIntent {
+            asset: leg.asset,
+            buy: leg.action == "buy",
+            price: leg.protect_px,
+            size: leg.order_qty,
+            cloid,
+            tif: hypersdk::hypercore::types::TimeInForce::Ioc,
+            reduce_only: leg.reduce_only,
+        });
+    }
+    store.save(&report)?;
+    let outcomes = adapter.place_orders(signer, &intents).await;
+    match outcomes {
+        Ok(outcomes) => {
+            for (index, outcome) in order_indices.iter().zip(outcomes) {
+                let leg = &mut report.legs[*index];
+                let result = classify_place_result(Ok(outcome), leg.order_qty);
+                apply_leg_result(leg, result);
+            }
+        }
+        Err(error) => {
+            let rejected = matches!(error, AdapterError::Permission(_));
+            let detail = error.to_string();
+            for index in &order_indices {
+                let leg = &mut report.legs[*index];
+                if rejected {
                     leg.status = AdjustmentLegStatus::Rejected;
-                    leg.result = Some(message);
-                    true
-                }
-                LegResult::Unknown(message) => {
+                } else {
                     leg.status = AdjustmentLegStatus::Unknown;
-                    leg.result = Some(message);
-                    true
                 }
-            };
-            (
-                stop,
-                leg.status == AdjustmentLegStatus::Unknown,
-                leg.coin.clone(),
-                leg.result.clone().unwrap_or_else(|| "未全部成交".into()),
-            )
-        };
-        if unknown {
-            finish_unknown(&mut report, format!("{coin} 的结果未知: {detail}"));
-            save_after_write(&store, &report)?;
-            return Ok(report);
-        }
-        if stop {
-            finish_known(&mut report, format!("{coin}: {detail}；已停止后续写操作"));
-        }
-        save_after_write(&store, &report)?;
-        if stop {
-            return Ok(report);
+                leg.result = Some(detail.clone());
+            }
         }
     }
+    let unknown_details: Vec<String> = order_indices
+        .iter()
+        .filter(|index| report.legs[**index].status == AdjustmentLegStatus::Unknown)
+        .map(|index| {
+            let leg = &report.legs[*index];
+            format!(
+                "{}: {}",
+                leg.coin,
+                leg.result.as_deref().unwrap_or("结果未知")
+            )
+        })
+        .collect();
+    if !unknown_details.is_empty() {
+        finish_unknown(
+            &mut report,
+            format!("同批订单存在待核对结果：{}", unknown_details.join("；")),
+        );
+        save_after_write(&store, &report)?;
+        return Ok(report);
+    }
+    let incomplete_details: Vec<String> = order_indices
+        .iter()
+        .filter(|index| {
+            matches!(
+                report.legs[**index].status,
+                AdjustmentLegStatus::PartiallyFilled | AdjustmentLegStatus::Rejected
+            )
+        })
+        .map(|index| {
+            let leg = &report.legs[*index];
+            format!(
+                "{}: {}",
+                leg.coin,
+                leg.result.as_deref().unwrap_or("未全部成交")
+            )
+        })
+        .collect();
+    if !incomplete_details.is_empty() {
+        finish_known(
+            &mut report,
+            format!("同批订单未全部成交：{}", incomplete_details.join("；")),
+        );
+        save_after_write(&store, &report)?;
+        return Ok(report);
+    }
+    save_after_write(&store, &report)?;
 
     let actual = match adapter
         .pair_account(request.account, &request.pair.descriptor)
@@ -1812,32 +1862,24 @@ mod tests {
             ]));
         });
         let spot_flag = spot_filled.clone();
-        server.mock(move |when, then| {
-            when.method(httpmock::Method::POST)
-                .path("/exchange")
-                .body_includes(r#""a":10142"#)
-                .body_includes(r#""r":false"#);
-            let flag = spot_flag.clone();
-            then.respond_with(move |_| {
-                flag.store(true, Ordering::SeqCst);
-                httpmock::HttpMockResponse::builder()
-                    .status(200)
-                    .body(filled(1, "0.02", "50000"))
-                    .build()
-            });
-        });
         let perp_flag = perp_filled.clone();
         server.mock(move |when, then| {
             when.method(httpmock::Method::POST)
                 .path("/exchange")
+                .body_includes(r#""a":10142"#)
                 .body_includes(r#""a":110000"#)
                 .body_includes(r#""r":false"#);
-            let flag = perp_flag.clone();
+            let spot_flag = spot_flag.clone();
+            let perp_flag = perp_flag.clone();
             then.respond_with(move |_| {
-                flag.store(true, Ordering::SeqCst);
+                spot_flag.store(true, Ordering::SeqCst);
+                perp_flag.store(true, Ordering::SeqCst);
                 httpmock::HttpMockResponse::builder()
                     .status(200)
-                    .body(filled(2, "10", "100"))
+                    .body(order_batch(vec![
+                        fill_status(1, "0.02", "50000"),
+                        fill_status(2, "10", "100"),
+                    ]))
                     .build()
             });
         });
@@ -1871,15 +1913,20 @@ mod tests {
         )
     }
 
-    fn filled(oid: u64, qty: &str, price: &str) -> String {
-        format!(
-            r#"{{"status":"ok","response":{{"type":"order","data":{{"statuses":[
-                {{"filled":{{"totalSz":"{qty}","avgPx":"{price}","oid":{oid}}}}}]}}}}}}"#
-        )
+    fn fill_status(oid: u64, qty: &str, price: &str) -> serde_json::Value {
+        serde_json::json!({"filled": {"totalSz": qty, "avgPx": price, "oid": oid}})
     }
 
-    fn rejected() -> &'static str {
-        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"rejected"}]}}}"#
+    fn order_batch(statuses: Vec<serde_json::Value>) -> String {
+        serde_json::json!({
+            "status": "ok",
+            "response": {"type": "order", "data": {"statuses": statuses}}
+        })
+        .to_string()
+    }
+
+    fn filled(oid: u64, qty: &str, price: &str) -> String {
+        order_batch(vec![fill_status(oid, qty, price)])
     }
 
     #[tokio::test]
@@ -1958,54 +2005,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settings_changed_after_first_fill_stop_the_next_increase() {
-        let (server, fixture) = setup(vec![account("0", "0")]).await;
-        let leverage = fixture.leverage.clone();
-        let first = server.mock(|when, then| {
-            when.method(httpmock::Method::POST)
-                .path("/exchange")
-                .body_includes(r#""a":110000"#);
-            then.respond_with(move |_| {
-                leverage.store(4, Ordering::SeqCst);
-                httpmock::HttpMockResponse::builder()
-                    .status(200)
-                    .body(filled(1, "200", "10"))
-                    .build()
-            });
-        });
-        let second = server.mock(|when, then| {
-            when.method(httpmock::Method::POST)
-                .path("/exchange")
-                .body_includes(r#""a":110001"#);
-            then.status(500);
-        });
-        let report = run_adjust(
-            &Adapter::with_base_url(&server.base_url()),
-            Some(&signer()),
-            &fixture.request(),
-            true,
-        )
-        .await
-        .unwrap();
-        assert_eq!(report.status, AdjustmentStatus::Incomplete);
-        assert_eq!(report.legs[0].status, AdjustmentLegStatus::Filled);
-        assert_eq!(first.calls(), 1);
-        assert_eq!(second.calls(), 0);
-    }
-
-    #[tokio::test]
     async fn close_remains_available_when_settings_are_unreadable() {
         let (server, fixture) = setup(vec![account("10", "-2"), account("0", "0")]).await;
         fixture.leverage.store(0, Ordering::SeqCst);
-        for (asset, qty, px) in [(110000, "10", "10"), (110001, "2", "50")] {
-            server.mock(|when, then| {
-                when.method(httpmock::Method::POST)
-                    .path("/exchange")
-                    .body_includes(format!(r#""a":{asset}"#))
-                    .body_includes(r#""r":true"#);
-                then.status(200).body(filled(asset, qty, px));
-            });
-        }
+        let exchange = server.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/exchange")
+                .body_includes(r#""a":110000"#)
+                .body_includes(r#""a":110001"#)
+                .body_includes(r#""r":true"#);
+            then.status(200).body(order_batch(vec![
+                fill_status(110000, "10", "10"),
+                fill_status(110001, "2", "50"),
+            ]));
+        });
         let mut request = fixture.request();
         request.target_notional = Decimal::ZERO;
         let result = run_adjust(
@@ -2017,6 +2030,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.status, AdjustmentStatus::Succeeded);
+        assert_eq!(exchange.calls(), 1);
         assert_eq!(fixture.settings_reads.load(Ordering::SeqCst), 0);
     }
 
@@ -2318,25 +2332,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_reduces_before_increasing_and_checks_actual_positions() {
+    async fn execute_batches_reduce_first_and_checks_actual_positions() {
         let (server, fixture) = setup(vec![account("250", "-30"), account("200", "-40")]).await;
-        let reduce = server.mock(|when, then| {
+        let exchange = server.mock(|when, then| {
             when.method(httpmock::Method::POST)
                 .path("/exchange")
                 .body_includes(r#""a":110000"#)
-                .body_includes(r#""b":false"#)
-                .body_includes(r#""r":true"#)
-                .body_includes(r#""s":"50""#);
-            then.status(200).body(filled(11, "50", "10"));
-        });
-        let increase = server.mock(|when, then| {
-            when.method(httpmock::Method::POST)
-                .path("/exchange")
                 .body_includes(r#""a":110001"#)
-                .body_includes(r#""b":false"#)
-                .body_includes(r#""r":false"#)
+                .body_includes(r#""s":"50""#)
                 .body_includes(r#""s":"10""#);
-            then.status(200).body(filled(12, "10", "50"));
+            then.respond_with(|request| {
+                let body: serde_json::Value = serde_json::from_str(&request.body_string()).unwrap();
+                let orders = body["action"]["orders"].as_array().unwrap();
+                assert_eq!(orders[0]["a"], 110000);
+                assert_eq!(orders[1]["a"], 110001);
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(order_batch(vec![
+                        fill_status(11, "50", "10"),
+                        fill_status(12, "10", "50"),
+                    ]))
+                    .build()
+            });
         });
         let report = run_adjust(
             &Adapter::with_base_url(&server.base_url()),
@@ -2347,27 +2364,24 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(report.status, AdjustmentStatus::Succeeded);
-        assert_eq!(reduce.calls(), 1);
-        assert_eq!(increase.calls(), 1);
+        assert_eq!(exchange.calls(), 1);
         assert_eq!(report.legs[0].final_size, Some(Decimal::new(200, 0)));
         assert_eq!(report.legs[1].final_size, Some(Decimal::new(40, 0)));
         assert!(fixture.state_dir.exists());
     }
 
     #[tokio::test]
-    async fn rejection_stops_second_leg_and_allows_fresh_preview() {
+    async fn batch_rejection_preserves_other_leg_result_and_allows_fresh_preview() {
         let (server, fixture) = setup(vec![account("250", "-30")]).await;
-        let first = server.mock(|when, then| {
+        let exchange = server.mock(|when, then| {
             when.method(httpmock::Method::POST)
                 .path("/exchange")
-                .body_includes(r#""a":110000"#);
-            then.status(200).body(rejected());
-        });
-        let second = server.mock(|when, then| {
-            when.method(httpmock::Method::POST)
-                .path("/exchange")
+                .body_includes(r#""a":110000"#)
                 .body_includes(r#""a":110001"#);
-            then.status(200).body(filled(12, "10", "50"));
+            then.status(200).body(order_batch(vec![
+                serde_json::json!({"error": "rejected"}),
+                fill_status(12, "10", "50"),
+            ]));
         });
         let adapter = Adapter::with_base_url(&server.base_url());
         let report = run_adjust(&adapter, Some(&signer()), &fixture.request(), true)
@@ -2375,13 +2389,9 @@ mod tests {
             .unwrap();
         assert_eq!(report.status, AdjustmentStatus::Incomplete);
         assert_eq!(report.legs[0].status, AdjustmentLegStatus::Rejected);
-        assert_eq!(report.legs[1].status, AdjustmentLegStatus::NotSent);
-        assert_eq!(
-            report.legs[1].result.as_deref(),
-            Some("本次执行已停止，订单未发送")
-        );
-        assert_eq!(first.calls(), 1);
-        assert_eq!(second.calls(), 0);
+        assert_eq!(report.legs[1].status, AdjustmentLegStatus::Filled);
+        assert_eq!(report.legs[1].confirmed_qty, Decimal::TEN);
+        assert_eq!(exchange.calls(), 1);
         let preview = run_adjust(&adapter, None, &fixture.request(), false)
             .await
             .unwrap();
@@ -2389,7 +2399,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_execution_rechecks_depth_within_fixed_slippage_cap() {
+    async fn managed_execution_rechecks_both_depths_and_submits_one_batch() {
         let (server, fixture) = setup(vec![account("0", "0"), account("200", "-40")]).await;
         {
             let mut books = fixture.books.lock().unwrap();
@@ -2402,19 +2412,17 @@ mod tests {
                 .unwrap()
                 .push_back(("49.998".into(), "50.002".into()));
         }
-        let first = server.mock(|when, then| {
+        let exchange = server.mock(|when, then| {
             when.method(httpmock::Method::POST)
                 .path("/exchange")
                 .body_includes(r#""a":110000"#)
-                .body_includes(r#""p":"10.005""#);
-            then.status(200).body(filled(11, "200", "10.002"));
-        });
-        let second = server.mock(|when, then| {
-            when.method(httpmock::Method::POST)
-                .path("/exchange")
                 .body_includes(r#""a":110001"#)
-                .body_includes(r#""p":"49.975""#);
-            then.status(200).body(filled(12, "40", "49.998"));
+                .body_includes(r#""p":"10.01""#)
+                .body_includes(r#""p":"49.95""#);
+            then.status(200).body(order_batch(vec![
+                fill_status(11, "200", "10.002"),
+                fill_status(12, "40", "49.998"),
+            ]));
         });
         let report = run_adjust(
             &Adapter::with_base_url(&server.base_url()),
@@ -2427,15 +2435,14 @@ mod tests {
 
         assert_eq!(report.status, AdjustmentStatus::Succeeded, "{report:?}");
         assert_eq!(report.legs[0].mid_px, Decimal::TEN);
-        assert_eq!(report.legs[0].protect_px, Decimal::new(10005, 3));
-        assert_eq!(report.legs[1].protect_px, Decimal::new(49975, 3));
-        assert_eq!(first.calls(), 1);
-        assert_eq!(second.calls(), 1);
+        assert_eq!(report.legs[0].protect_px, Decimal::new(10010, 3));
+        assert_eq!(report.legs[1].protect_px, Decimal::new(49950, 3));
+        assert_eq!(exchange.calls(), 1);
         assert_eq!(
             report.legs[0].depth.as_ref().unwrap().worst_fill_px,
             Decimal::new(10002, 3)
         );
-        assert_eq!(report.max_slippage_bps, 5);
+        assert_eq!(report.max_slippage_bps, 10);
     }
 
     #[tokio::test]
@@ -2462,7 +2469,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn second_leg_depth_loss_preserves_first_fill_without_sending_second() {
+    async fn second_leg_depth_loss_blocks_entire_batch_before_send() {
         let (server, fixture) = setup(vec![account("0", "0")]).await;
         fixture
             .books
@@ -2470,7 +2477,7 @@ mod tests {
             .unwrap()
             .get_mut("xyz:CRWV")
             .unwrap()
-            .push_back(("49.970".into(), "50.001".into()));
+            .push_back(("49.940".into(), "50.001".into()));
         let first = server.mock(|when, then| {
             when.method(httpmock::Method::POST)
                 .path("/exchange")
@@ -2492,7 +2499,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(report.status, AdjustmentStatus::Incomplete);
-        assert_eq!(report.legs[0].status, AdjustmentLegStatus::Filled);
+        assert_eq!(report.legs[0].status, AdjustmentLegStatus::NotSent);
         assert_eq!(report.legs[1].status, AdjustmentLegStatus::NotSent);
         assert!(report.legs[1].depth.is_none());
         assert!(
@@ -2501,7 +2508,7 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("深度不足"))
         );
-        assert_eq!(first.calls(), 1);
+        assert_eq!(first.calls(), 0);
         assert_eq!(second.calls(), 0);
     }
 
@@ -2518,7 +2525,7 @@ mod tests {
             .await
             .unwrap();
         let mut request = fixture.request();
-        request.max_slippage_bps = 10;
+        request.max_slippage_bps = 20;
         let error = submit_browser_adjustment(
             &adapter,
             &request,
@@ -2533,19 +2540,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_fill_stops_second_leg() {
+    async fn partial_fill_preserves_both_batch_results() {
         let (server, fixture) = setup(vec![account("250", "-30")]).await;
-        server.mock(|when, then| {
+        let exchange = server.mock(|when, then| {
             when.method(httpmock::Method::POST)
                 .path("/exchange")
-                .body_includes(r#""a":110000"#);
-            then.status(200).body(filled(11, "25", "10"));
-        });
-        let second = server.mock(|when, then| {
-            when.method(httpmock::Method::POST)
-                .path("/exchange")
+                .body_includes(r#""a":110000"#)
                 .body_includes(r#""a":110001"#);
-            then.status(200).body(filled(12, "10", "50"));
+            then.status(200).body(order_batch(vec![
+                fill_status(11, "25", "10"),
+                fill_status(12, "10", "50"),
+            ]));
         });
         let report = run_adjust(
             &Adapter::with_base_url(&server.base_url()),
@@ -2557,7 +2562,36 @@ mod tests {
         .unwrap();
         assert_eq!(report.status, AdjustmentStatus::Incomplete);
         assert_eq!(report.legs[0].status, AdjustmentLegStatus::PartiallyFilled);
-        assert_eq!(second.calls(), 0);
+        assert_eq!(report.legs[1].status, AdjustmentLegStatus::Filled);
+        assert_eq!(exchange.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn incomplete_batch_response_marks_all_legs_unknown() {
+        let (server, fixture) = setup(vec![account("250", "-30")]).await;
+        let exchange = server.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/exchange")
+                .body_includes(r#""a":110000"#)
+                .body_includes(r#""a":110001"#);
+            then.status(200).body(filled(11, "50", "10"));
+        });
+        let report = run_adjust(
+            &Adapter::with_base_url(&server.base_url()),
+            Some(&signer()),
+            &fixture.request(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.status, AdjustmentStatus::Unknown);
+        assert!(
+            report
+                .legs
+                .iter()
+                .all(|leg| leg.status == AdjustmentLegStatus::Unknown)
+        );
+        assert_eq!(exchange.calls(), 1);
     }
 
     #[tokio::test]
@@ -2784,7 +2818,7 @@ mod tests {
                 .iter()
                 .all(|leg| leg.status == AdjustmentLegStatus::NotSent)
         );
-        assert_eq!(report.legs[0].protect_px, Decimal::new(10005, 3));
+        assert_eq!(report.legs[0].protect_px, Decimal::new(10010, 3));
         assert!(
             report
                 .diagnostics

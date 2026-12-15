@@ -88,7 +88,28 @@ def _active_execution(cursor, network: str, pair_id: str, account: str) -> dict 
     return {"request_id": str(row["request_id"]), "status": row["status"]}
 
 
-def _metadata(row: dict | None, active_execution: dict | None = None) -> dict:
+def _recovery_execution(cursor, network: str, pair_id: str, account: str) -> dict | None:
+    cursor.execute(
+        """
+        SELECT request_id, status FROM hyperliquid_execution_requests
+        WHERE network = %s AND pair_id = %s AND account_address = %s
+          AND status IN ('succeeded', 'incomplete')
+          AND jsonb_array_length(COALESCE(result->'legs', '[]'::jsonb)) > 0
+        ORDER BY created_at DESC LIMIT 1
+        """,
+        (network, pair_id, account),
+    )
+    row = cursor.fetchone()
+    if row is None or row["status"] != "incomplete":
+        return None
+    return {"request_id": str(row["request_id"]), "status": "incomplete"}
+
+
+def _metadata(
+    row: dict | None,
+    active_execution: dict | None = None,
+    recovery_execution: dict | None = None,
+) -> dict:
     if row is None:
         return {
             "configured": False,
@@ -98,6 +119,7 @@ def _metadata(row: dict | None, active_execution: dict | None = None) -> dict:
             "created_at": None,
             "updated_at": None,
             "active_execution": active_execution,
+            "recovery_execution": recovery_execution,
         }
     active = row["status"] == "active"
     return {
@@ -109,6 +131,7 @@ def _metadata(row: dict | None, active_execution: dict | None = None) -> dict:
         "created_at": row["created_at"].isoformat(),
         "updated_at": row["updated_at"].isoformat(),
         "active_execution": active_execution,
+        "recovery_execution": recovery_execution,
     }
 
 
@@ -118,8 +141,11 @@ def get_wallet(url: str, pair_id: str, account_address: str, owner_account_id: i
         with conn.cursor() as cursor:
             row = _wallet_row(cursor, descriptor["network"], pair_id, account)
             active = _active_execution(cursor, descriptor["network"], pair_id, account)
+            recovery = None if active is not None else _recovery_execution(
+                cursor, descriptor["network"], pair_id, account,
+            )
             return {"network": descriptor["network"], "pair_id": pair_id,
-                    "account_address": account, **_metadata(row, active)}
+                    "account_address": account, **_metadata(row, active, recovery)}
 
 
 def _challenge_hash(challenge_id: str) -> str:

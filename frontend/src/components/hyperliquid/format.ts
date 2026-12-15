@@ -12,6 +12,19 @@ export const significantDigits = (value: string | null | undefined, digits = 5) 
 export const signed = (value: string | null | undefined) =>
   value == null || value === '' ? '—' : `${Number(value) >= 0 ? '+' : ''}${value}`;
 
+const usdFormatter = new Intl.NumberFormat('en-US', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+export const formatUsd = (value: string | null | undefined, withSign = false) => {
+  if (value == null || value === '') return '—';
+  const number = Number(value);
+  if (!Number.isFinite(number)) return '—';
+  const normalized = Math.abs(number) < 0.005 ? 0 : number;
+  return `${withSign && normalized > 0 ? '+' : ''}${usdFormatter.format(normalized)} USD`;
+};
+
 /** 小数字符串转百分数（如 "0.00001" → "0.00100%"）。 */
 export const pctFromFraction = (value: string | null | undefined, dp = 5) =>
   value == null || value === '' ? '—' : `${(Number(value) * 100).toFixed(dp)}%`;

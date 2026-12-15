@@ -328,6 +328,37 @@ pub enum PlaceOutcome {
     Rejected(String),
 }
 
+fn place_outcomes(
+    statuses: Vec<OrderResponseStatus>,
+    expected: usize,
+) -> Result<Vec<PlaceOutcome>, AdapterError> {
+    if statuses.len() != expected {
+        return Err(AdapterError::BadResponse(format!(
+            "下单响应状态数量不匹配：预期 {expected}，实际 {}",
+            statuses.len()
+        )));
+    }
+    statuses
+        .into_iter()
+        .map(|status| match status {
+            OrderResponseStatus::Resting { oid, .. } => Ok(PlaceOutcome::Resting { oid }),
+            OrderResponseStatus::Filled {
+                oid,
+                total_sz,
+                avg_px,
+            } => Ok(PlaceOutcome::Filled {
+                oid,
+                total_sz,
+                avg_px,
+            }),
+            OrderResponseStatus::Error(e) => Ok(PlaceOutcome::Rejected(e)),
+            other => Err(AdapterError::BadResponse(format!(
+                "未预期的订单状态: {other:?}"
+            ))),
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub enum CancelOutcome {
     Canceled,
@@ -630,17 +661,37 @@ impl Adapter {
         signer: &PrivateKeySigner,
         intent: &OrderIntent,
     ) -> Result<PlaceOutcome, AdapterError> {
+        self.place_orders(signer, std::slice::from_ref(intent))
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| AdapterError::BadResponse("下单响应中没有任何订单状态".into()))
+    }
+
+    pub async fn place_orders(
+        &self,
+        signer: &PrivateKeySigner,
+        intents: &[OrderIntent],
+    ) -> Result<Vec<PlaceOutcome>, AdapterError> {
+        if intents.is_empty() {
+            return Err(AdapterError::BadResponse(
+                "批量下单至少需要一个订单意图".into(),
+            ));
+        }
         let nonce = self.next_nonce()?;
         let batch = BatchOrder {
-            orders: vec![OrderRequest {
-                asset: intent.asset,
-                is_buy: intent.buy,
-                limit_px: intent.price,
-                sz: intent.size,
-                reduce_only: intent.reduce_only,
-                order_type: OrderTypePlacement::Limit { tif: intent.tif },
-                cloid: intent.cloid,
-            }],
+            orders: intents
+                .iter()
+                .map(|intent| OrderRequest {
+                    asset: intent.asset,
+                    is_buy: intent.buy,
+                    limit_px: intent.price,
+                    sz: intent.size,
+                    reduce_only: intent.reduce_only,
+                    order_type: OrderTypePlacement::Limit { tif: intent.tif },
+                    cloid: intent.cloid,
+                })
+                .collect(),
             grouping: OrderGrouping::Na,
             builder: None,
         };
@@ -649,28 +700,7 @@ impl Adapter {
             .place(signer, batch, nonce, None, None)
             .await
             .map_err(classify_action_error)?;
-        let status = statuses
-            .into_iter()
-            .next()
-            .ok_or_else(|| AdapterError::BadResponse("下单响应中没有任何订单状态".into()))?;
-        Ok(match status {
-            OrderResponseStatus::Resting { oid, .. } => PlaceOutcome::Resting { oid },
-            OrderResponseStatus::Filled {
-                oid,
-                total_sz,
-                avg_px,
-            } => PlaceOutcome::Filled {
-                oid,
-                total_sz,
-                avg_px,
-            },
-            OrderResponseStatus::Error(e) => PlaceOutcome::Rejected(e),
-            other => {
-                return Err(AdapterError::BadResponse(format!(
-                    "未预期的订单状态: {other:?}"
-                )));
-            }
-        })
+        place_outcomes(statuses, intents.len())
     }
 
     pub async fn place_signed_order(

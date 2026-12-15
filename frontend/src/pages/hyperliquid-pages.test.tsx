@@ -162,8 +162,12 @@ test('基金总览合并 BTC 经济敞口并保留实际市场与 Pair 来源', 
   const html = renderOverview(qc).replace(/<!-- -->/g, '');
   assert.match(html, /基金敞口/);
   assert.match(html, /-0\.004/);
-  assert.match(html, /-946\.352 USD/);
-  assert.match(html, /2946\.352 USD/);
+  assert.match(html, /-946\.35 USD/);
+  assert.match(html, /2,946\.35 USD/);
+  assert.match(html, /aria-label="基金净名义说明"/);
+  assert.match(html, /它不是未实现盈亏/);
+  assert.match(html, /aria-label="净数量说明"/);
+  assert.match(html, /多头与空头不做抵消/);
   assert.match(html, /BTC -0\.024/);
   assert.match(html, /UBTC \+0\.02/);
   assert.match(html, /来源 hype-btc/);
@@ -494,5 +498,9 @@ test('调仓使用说明子页面包含操作步骤、差额示例和异常处�
   assert.match(html, /调仓弹框不要求输入私钥/);
   assert.match(html, /禁止输入原交易账户私钥/);
   assert.match(html, /调仓结果未知/);
+  assert.match(html, /0\.10%/);
+  assert.match(html, /同一批量 IOC 请求/);
+  assert.match(html, /按最新实际仓位预览补差/);
+  assert.match(html, /处理未完成调仓/);
   assert.match(html, /禁止直接重试/);
 });

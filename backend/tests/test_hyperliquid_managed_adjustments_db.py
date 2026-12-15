@@ -70,7 +70,7 @@ def report(revision: str, request_id: str, status="succeeded") -> dict:
         "config_revision": revision,
         "account_address": ADDRESS_LOWER,
         "target_notional": "2000",
-        "max_slippage_bps": 5,
+        "max_slippage_bps": 10,
         "created_at": "2026-11-04T00:00:00Z",
         "legs": [
             {"coin": "xyz:NBIS", "status": "prepared", "confirmed_qty": "0", "cloid": None, "nonce": None, "oid": None},
@@ -124,10 +124,10 @@ def test_request_id_cannot_change_slippage_after_preview(ready, monkeypatch):
     monkeypatch.setattr(managed.adjustments, "_invoke", lambda *_args, **_kwargs: pytest.fail("must not execute"))
     with pytest.raises(wallets.WalletError, match="其他调仓请求"):
         managed.execute_managed(ready.runtime_url, "nbis-crwv", ADDRESS_LOWER, pairs.load_pairs()[0],
-            "2000", "2000", request_id, 1, session(), max_slippage_bps=10)
+            "2000", "2000", request_id, 1, session(), max_slippage_bps=20)
     with pytest.raises(wallets.WalletError, match="其他调仓请求"):
         managed.preview_managed(ready.runtime_url, "nbis-crwv", ADDRESS_LOWER, pairs.load_pairs()[0],
-            "2000", request_id, 1, session(), max_slippage_bps=10)
+            "2000", request_id, 1, session(), max_slippage_bps=20)
 
 def test_request_id_cannot_change_weights_after_preview(ready, monkeypatch):
     request_id = str(uuid.uuid4())
@@ -164,7 +164,13 @@ def test_managed_request_id_cannot_change_leg_scope(ready, monkeypatch) -> None:
 def test_unknown_blocks_new_execution_and_wallet_mutation(ready, monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("HL_APP_EXECUTION_STATE_DIR", str(tmp_path / "state"))
     request_id = str(uuid.uuid4())
-    monkeypatch.setattr(managed.adjustments, "preview", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], request_id, "preview"))
+
+    def pre_send_report(*_args, **_kwargs):
+        value = report(pairs.load_pairs()[0], request_id, "preview")
+        value["legs"][0].update(status="not_required", action="none", order_qty="0")
+        return value
+
+    monkeypatch.setattr(managed.adjustments, "preview", pre_send_report)
     preview(ready, request_id)
     monkeypatch.setattr(
         managed.adjustments, "_invoke",
@@ -212,6 +218,46 @@ def test_resolve_not_sent_refuses_action_id(ready, monkeypatch, tmp_path) -> Non
     assert execute(ready, request_id)["managed_status"] == "unknown"
     with pytest.raises(wallets.WalletError, match="动作 ID"):
         managed.resolve_not_sent(ready.runtime_url, "nbis-crwv", request_id)
+
+
+def test_wallet_restores_latest_incomplete_until_success(ready, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HL_APP_EXECUTION_STATE_DIR", str(tmp_path / "state"))
+    first = str(uuid.uuid4())
+    monkeypatch.setattr(managed.adjustments, "preview", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], first, "preview"))
+    preview(ready, first)
+    monkeypatch.setattr(managed.adjustments, "_invoke", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], first, "incomplete"))
+    assert execute(ready, first)["managed_status"] == "incomplete"
+    wallet = wallets.get_wallet(ready.runtime_url, "nbis-crwv", ADDRESS_LOWER)
+    assert wallet["active_execution"] is None
+    assert wallet["recovery_execution"] == {"request_id": first, "status": "incomplete"}
+
+    with psycopg2.connect(ready.runtime_url) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO hyperliquid_execution_requests (
+                    request_id, actor, network, pair_id, account_address, config_revision,
+                    target_notional, request_payload_hash, preview_hash, wallet_address,
+                    wallet_version, status, result, owner_account_id
+                )
+                SELECT %s, actor, network, pair_id, account_address, config_revision,
+                       target_notional, request_payload_hash, preview_hash, wallet_address,
+                       wallet_version, 'succeeded', '{"legs":[]}'::jsonb, owner_account_id
+                FROM hyperliquid_execution_requests WHERE request_id = %s
+                """,
+                (str(uuid.uuid4()), first),
+            )
+    assert wallets.get_wallet(
+        ready.runtime_url, "nbis-crwv", ADDRESS_LOWER,
+    )["recovery_execution"] == {"request_id": first, "status": "incomplete"}
+
+    second = str(uuid.uuid4())
+    monkeypatch.setattr(managed.adjustments, "preview", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], second, "preview"))
+    preview(ready, second)
+    monkeypatch.setattr(managed.adjustments, "_invoke", lambda *_args, **_kwargs: report(pairs.load_pairs()[0], second))
+    assert execute(ready, second)["managed_status"] == "succeeded"
+    wallet = wallets.get_wallet(ready.runtime_url, "nbis-crwv", ADDRESS_LOWER)
+    assert wallet["recovery_execution"] is None
 
 
 def test_offline_key_rotation_dry_run_and_apply(ready, monkeypatch, tmp_path) -> None:

@@ -43,7 +43,7 @@ class AdjustmentPreview(BaseModel):
     target_notional: str = Field(min_length=1, max_length=40)
     account_address: str = Field(min_length=42, max_length=42)
     config_revision: str = Field(min_length=64, max_length=64)
-    max_slippage_bps: int = Field(default=5, ge=1, le=50, strict=True)
+    max_slippage_bps: int = Field(default=10, ge=1, le=50, strict=True)
     target_leg_weights: list[str] | None = Field(default=None, min_length=2, max_length=2)
     leg_indices: list[int] | None = Field(default=None, max_length=2)
 

@@ -79,9 +79,9 @@ export function HyperliquidAdjustmentGuidePage() {
           <CardHeader><CardTitle className="text-base">订单怎样成交</CardTitle></CardHeader>
           <CardContent className="space-y-2 text-sm text-muted-foreground">
             <p>每腿每次动作至多发送一笔 IOC 限价单：可立即成交的部分成交，未成交部分由交易所取消，不会长期挂在盘口。</p>
-            <p>最大允许滑点默认 0.05%，可在弹窗调整。保护价相对每腿计划中间价确定，按合法价格精度向内取整；预览及每腿发送前都检查限价内可见挂单量能否覆盖整笔数量。托管执行会重新读取盘口生成计划，发送时不自动扩大上限。深度不足或盘口过期时停止并要求重新预览。降低敞口的腿先于增仓执行：永续减仓单使用 reduce-only，现货卖出按可用余额约束，避免反向开仓或卖成负仓。</p>
+            <p>最大允许滑点默认 0.10%，可在弹窗调整。保护价相对每腿计划中间价确定，按合法价格精度向内取整；预览及托管发送前都检查限价内可见挂单量能否覆盖整笔数量。托管执行会先复核所有待下单腿，任一腿深度不足或盘口过期时，两腿都不会发送；全部通过后在同一批量 IOC 请求中提交，减仓腿排在增仓腿之前。发送时不自动扩大上限，永续减仓单使用 reduce-only，现货卖出按可用余额约束。</p>
             <p>数量按市场精度向下取整，所以最终名义可能略低于输入目标。最低下单差额按 10 USD 检查，每腿目标硬上限默认为 15000 USD。</p>
-            <p>两腿不是原子交易。拒单或部分成交后停止后续写操作，不自动追单，也不自动反向补偿。</p>
+            <p>同批提交不代表原子成交。交易所仍可能只成交一腿或部分数量，系统逐腿保存结果，不自动追单，也不自动反向补偿。</p>
           </CardContent>
         </Card>
 
@@ -90,8 +90,8 @@ export function HyperliquidAdjustmentGuidePage() {
           <CardContent className="space-y-2 text-sm">
             <p><span className="font-medium">调仓预览：</span><span className="text-muted-foreground">只显示计划，尚未下单。</span></p>
             <p><span className="font-medium">调仓已完成：</span><span className="text-muted-foreground">两腿订单均已全部成交，并已核对交易所实际持仓。</span></p>
-            <p><span className="font-medium">调仓未完成：</span><span className="text-muted-foreground">发生拒单或部分成交。可以重新预览最新差额，但系统不会自动补单。</span></p>
-            <p><span className="font-medium text-rose-600">调仓结果未知：</span><span className="text-muted-foreground">可能发生超时、断线或持仓核对不一致。禁止直接重试，应记录 action ID 和 cloid，先人工核对交易所订单、成交和实际持仓。若动作与订单标识均为空，可点击“核对未发送并解除阻塞”；服务端确认没有执行回执后会标为未执行，存在标识或回执时不会开放解除。</span></p>
+            <p><span className="font-medium">调仓未完成：</span><span className="text-muted-foreground">发生拒单或部分成交。页面会明确区分没有成交与已有成交，并提供重新预览入口；已有成交时必须按最新实际仓位预览补差，不重复执行原请求。关闭或刷新页面后仍可点击“处理未完成调仓”返回，后续成功调仓才清除恢复状态。若不继续原目标，可先修改希望保留的基准目标再预览。系统不会自动补单。</span></p>
+            <p><span className="font-medium text-rose-600">调仓结果未知：</span><span className="text-muted-foreground">可能发生超时、断线或持仓核对不一致。禁止直接重试，应记录 action ID 和 cloid，先人工核对交易所订单、成交和实际持仓。若动作与订单标识均为空，可点击“核对未发送并解除阻塞”；无需交易腿只有在动作和数量均为零时才符合条件。服务端确认没有成交或执行回执后会标为未执行，存在订单标识、成交或回执时不会开放解除。</span></p>
           </CardContent>
         </Card>
       </div>

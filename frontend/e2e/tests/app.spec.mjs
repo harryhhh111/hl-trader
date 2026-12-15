@@ -35,8 +35,10 @@ test("基金总览合并 BTC 现货与永续并保留市场来源", async ({ pag
   const card = page.getByLabel("基金敞口");
   await expect(card).toBeVisible();
   await expect(card.getByText("-0.004", { exact: true })).toBeVisible();
-  await expect(card.getByText("-946.352 USD", { exact: true }).first()).toBeVisible();
-  await expect(card.getByText("2946.352 USD", { exact: true }).first()).toBeVisible();
+  await expect(card.getByText("-946.35 USD", { exact: true }).first()).toBeVisible();
+  await expect(card.getByText("2,946.35 USD", { exact: true }).first()).toBeVisible();
+  await card.getByRole("button", { name: "基金净名义说明", exact: true }).hover();
+  await expect(card.getByText("所有实际仓位的多头名义市值减去空头名义市值，反映基金整体偏多或偏空；它不是未实现盈亏。", { exact: true })).toBeVisible();
   await expect(card.getByText("BTC -0.024", { exact: true })).toBeVisible();
   await expect(card.getByText("UBTC +0.02", { exact: true })).toBeVisible();
   await expect(card.getByText("来源 hype-btc", { exact: true }).first()).toBeVisible();

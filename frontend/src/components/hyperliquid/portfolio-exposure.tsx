@@ -1,18 +1,40 @@
+import { useId } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { CircleHelp } from 'lucide-react';
 
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { ApiError } from '@/lib/api/client';
-import { accountShort, formatTime, signed } from './format';
+import { accountShort, formatTime, formatUsd, signed } from './format';
 import { hlPortfolioQueryOptions } from './queries';
 
 const errorText = (error: unknown) => error instanceof ApiError
   ? error.detail || error.message
   : error instanceof Error ? error.message : '请求失败';
 
-const usd = (value: string | null, withSign = false) => value == null
-  ? '—'
-  : `${withSign ? signed(value) : value} USD`;
+function MetricLabel({ label, hint }: { label: string; hint: string }) {
+  const hintId = useId();
+  return (
+    <span className="group relative inline-flex items-start gap-1">
+      <span>{label}</span>
+      <button
+        type="button"
+        aria-label={`${label}说明`}
+        aria-describedby={hintId}
+        className="text-muted-foreground/70 outline-none transition-colors hover:text-foreground focus-visible:text-foreground"
+      >
+        <CircleHelp aria-hidden="true" className="h-3 w-3 -translate-y-0.5" />
+      </button>
+      <span
+        id={hintId}
+        role="tooltip"
+        className="absolute left-0 top-full z-20 mt-1 hidden w-64 whitespace-normal rounded-md border bg-popover px-3 py-2 text-xs font-normal leading-5 text-popover-foreground shadow-md group-hover:block group-focus-within:block"
+      >
+        {hint}
+      </span>
+    </span>
+  );
+}
 
 export function PortfolioExposure({ revision }: { revision: string }) {
   const query = useQuery(hlPortfolioQueryOptions(revision));
@@ -37,15 +59,21 @@ export function PortfolioExposure({ revision }: { revision: string }) {
             {query.isError && <p className="text-amber-600">聚合刷新失败，显示上次读数：{errorText(query.error)}</p>}
             <div className="grid gap-3 sm:grid-cols-3">
               <div>
-                <p className="text-xs text-muted-foreground">基金净名义</p>
-                <p className="font-mono text-lg">{usd(data.totals.net_notional, true)}</p>
+                <p className="text-xs text-muted-foreground">
+                  <MetricLabel label="基金净名义" hint="所有实际仓位的多头名义市值减去空头名义市值，反映基金整体偏多或偏空；它不是未实现盈亏。" />
+                </p>
+                <p className="font-mono text-lg">{formatUsd(data.totals.net_notional, true)}</p>
               </div>
               <div>
-                <p className="text-xs text-muted-foreground">基金总名义</p>
-                <p className="font-mono text-lg">{usd(data.totals.gross_notional)}</p>
+                <p className="text-xs text-muted-foreground">
+                  <MetricLabel label="基金总名义" hint="所有实际仓位名义市值的绝对值之和，多头与空头不做抵消，用于观察基金动用的总仓位规模。" />
+                </p>
+                <p className="font-mono text-lg">{formatUsd(data.totals.gross_notional)}</p>
               </div>
               <div>
-                <p className="text-xs text-muted-foreground">去重后的实际市场</p>
+                <p className="text-xs text-muted-foreground">
+                  <MetricLabel label="去重后的实际市场" hint="按账户和实际交易市场统计仓位数量。同一仓位被多个 Pair 引用时只计算一次，不同账户不去重。" />
+                </p>
                 <p className="font-mono text-lg">{data.market_count}</p>
               </div>
             </div>
@@ -56,9 +84,15 @@ export function PortfolioExposure({ revision }: { revision: string }) {
                   <thead className="text-xs text-muted-foreground border-b">
                     <tr>
                       <th className="py-2 pr-4 font-medium">标的</th>
-                      <th className="py-2 pr-4 font-medium">净数量</th>
-                      <th className="py-2 pr-4 font-medium">净名义</th>
-                      <th className="py-2 pr-4 font-medium">总名义</th>
+                      <th className="py-2 pr-4 font-medium">
+                        <MetricLabel label="净数量" hint="同一标的跨 Pair 和账户合并后的带方向数量：多头为正，空头为负，多空会相互抵消。" />
+                      </th>
+                      <th className="py-2 pr-4 font-medium">
+                        <MetricLabel label="净名义" hint="该标的多头名义市值减去空头名义市值；正值表示偏多，负值表示偏空，不代表浮盈或浮亏。" />
+                      </th>
+                      <th className="py-2 pr-4 font-medium">
+                        <MetricLabel label="总名义" hint="该标的所有实际仓位名义市值的绝对值之和，多头与空头不做抵消。" />
+                      </th>
                       <th className="py-2 font-medium">实际仓位与来源</th>
                     </tr>
                   </thead>
@@ -67,8 +101,8 @@ export function PortfolioExposure({ revision }: { revision: string }) {
                       <tr key={item.underlying} className="border-b last:border-0 align-top">
                         <td className="py-3 pr-4 font-medium">{item.underlying}</td>
                         <td className="py-3 pr-4 font-mono">{signed(item.net_size)}</td>
-                        <td className="py-3 pr-4 font-mono">{usd(item.net_notional, true)}</td>
-                        <td className="py-3 pr-4 font-mono">{usd(item.gross_notional)}</td>
+                        <td className="py-3 pr-4 font-mono">{formatUsd(item.net_notional, true)}</td>
+                        <td className="py-3 pr-4 font-mono">{formatUsd(item.gross_notional)}</td>
                         <td className="py-3">
                           <ul className="space-y-1.5">
                             {item.markets.map((market) => (
@@ -98,7 +132,7 @@ export function PortfolioExposure({ revision }: { revision: string }) {
               <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground border-t pt-3">
                 {data.accounts.map((account) => (
                   <span key={account.account_address}>
-                    {accountShort(account.account_address)}：净 {usd(account.net_notional, true)} / 总 {usd(account.gross_notional)}
+                    {accountShort(account.account_address)}：净 {formatUsd(account.net_notional, true)} / 总 {formatUsd(account.gross_notional)}
                   </span>
                 ))}
               </div>

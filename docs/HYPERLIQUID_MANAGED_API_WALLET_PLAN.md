@@ -274,10 +274,10 @@ GET  /api/v1/hyperliquid/pairs/{pair_id}/adjustments/managed-executions/{request
 4. 有运行中或未知请求时拒绝新执行。轮换和删除同样检查活动请求；`previewed` 可被新版本作废，但不能以旧版本执行。
 5. 原子地把匹配的 `previewed` 请求推进为 `running`，写 `execute_requested` 后提交，再解密私钥。没有配置则拒绝，不回退到其他钱包或全局私钥。
 6. 按第 6.2 节重新核对实时授权；使用 memfd 和继承 fd 调用 `adjust --execute --secret-fd N --state-dir ... --request-id <uuid>`。
-7. Rust 在发送任何订单前，把 request_id、action ID、cloid、两腿意图及配置身份写入现有持久执行状态。这样 Web 或 Python 崩溃后仍能由 request_id 找到回执并核对交易所订单。
+7. Rust 在发送任何订单前，先复核所有待下单腿的完整深度；任一失败则全部不发送。全部通过后，把 request_id、action ID、cloid、两腿意图及配置身份写入现有持久执行状态，将所有待执行腿标为 `pending`，再用同一 nonce 的 `BatchOrder` 提交。响应数量必须匹配，逐腿保存成交、拒绝、部分成交或未知；同批提交不代表原子成交。
 8. 完成后持久化原执行报告、action ID 和结果分类，写 `execute_finished` 并清理运行时缓存。确认尚未发送的授权失败、参数错误或执行器拒绝记为 `failed`；已可能发送但无法确认时才记为 `unknown`。父进程关闭 memfd；子进程结束或强杀后由内核回收剩余 fd。
 9. 请求超时、断线或进程崩溃时状态为 `unknown`，不自动重试、不自动补偿。前端或操作员用原 request_id 查询；Web 重启只把未完成请求标记为未知，不自动恢复发送。
-10. 结果未知时继续阻止该账户的新执行、轮换和删除，直到通过独立核对流程确认订单、成交和实际仓位后显式解除。涉及交易所的核对接口只读，不重新发送订单。若 action ID、cloid、nonce、订单 ID 和成交数量均为空，两腿处于 `prepared`／`not_sent`，且没有该 request_id 的执行回执，`POST .../managed-executions/{request_id}/resolve-not-sent` 可按“先保存回执、后发送订单”的执行顺序确认未发送，改为 `failed/not_sent_confirmed` 并写审计；只要有订单标识或匹配回执就拒绝自动解除。
+10. 结果未知时继续阻止该账户的新执行、轮换和删除，直到通过独立核对流程确认订单、成交和实际仓位后显式解除。涉及交易所的核对接口只读，不重新发送订单。若 action ID、cloid、nonce、订单 ID 和成交数量均为空，两腿处于 `prepared`／`not_sent`，或为满足 `action=none`、零交易数量的 `not_required` 无需交易腿，且没有该 request_id 的执行回执，`POST .../managed-executions/{request_id}/resolve-not-sent` 可按“先保存回执、后发送订单”的执行顺序确认未发送，改为 `failed/not_sent_confirmed` 并写审计；只要有订单标识、成交或匹配回执就拒绝自动解除。
 
 文件签名模式和托管模式分别判断就绪条件：托管模式不要求 `HL_APP_AGENT_SECRET_FILE`，旧文件模式不要求数据库钱包。两者都必须由 `HL_APP_TRADING_ENABLED` 显式开启。
 
@@ -299,7 +299,7 @@ GET  /api/v1/hyperliquid/pairs/{pair_id}/adjustments/managed-executions/{request
 - `使用已托管 API Wallet`：展示服务器端公开地址及版本，确认目标金额后执行。
 - `浏览器签名`：保留当前一次性本地私钥和扩展钱包流程。
 
-账户、pair、网络、配置或钱包版本变化时清除旧预览和 request_id。执行请求超时后保留 request_id 并轮询原状态，不生成新请求；刷新页面后可通过该账户的活动请求恢复进度展示。结果未知时显示 request_id、action ID（若已产生）和“禁止直接重试”。符合第 7 节发送前条件的请求同时显示“核对未发送并解除阻塞”，成功后保留未执行结果并允许重新预览；有真实订单标识或执行回执的未知请求不提供该按钮。
+账户、pair、网络、配置或钱包版本变化时清除旧预览和 request_id。执行请求超时后保留 request_id 并轮询原状态，不生成新请求；刷新页面后可通过该账户的活动请求恢复进度展示。已知 `incomplete` 不进入活动执行锁；钱包元数据在两腿调仓最近一次成功／未完成结果为未完成时返回 `recovery_execution`，忽略没有两腿明细的杠杆或保证金记录，后续成功调仓才清除。页面恢复未完成报告并提供按最新仓位补差入口。结果未知时显示 request_id、action ID（若已产生）和“禁止直接重试”。符合第 7 节发送前条件的请求同时显示“核对未发送并解除阻塞”，成功后保留未执行结果并允许重新预览；有真实订单标识或执行回执的未知请求不提供该按钮。
 
 ## 9. Docker 与部署变更
 

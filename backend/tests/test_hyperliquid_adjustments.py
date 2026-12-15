@@ -44,7 +44,7 @@ def report(revision: str, status: str = "preview") -> dict:
         "config_revision": revision,
         "account_address": ADDRESS_LOWER,
         "target_notional": "2000",
-        "max_slippage_bps": 5,
+        "max_slippage_bps": 10,
         "created_at": "2026-10-30T00:00:00Z",
         "legs": [{"coin": "xyz:NBIS"}, {"coin": "xyz:CRWV"}],
         "diagnostics": [],
@@ -58,16 +58,26 @@ def test_invalid_slippage_is_rejected_before_running(value, monkeypatch):
         adjustments.preview("unused", "pair", ADDRESS_LOWER, "0" * 64, "2000", max_slippage_bps=value)
 
 
+def test_default_slippage_is_ten_bps_in_cli_and_web(configured) -> None:
+    descriptor = next(item for item in pairs.load_pairs()[1] if item["id"] == "nbis-crwv")
+    argv = adjustments._base_argv(descriptor, ADDRESS_LOWER, Decimal("2000"), "adjust")
+    assert argv[argv.index("--max-slippage-bps") + 1] == "10"
+    body = hyperliquid.AdjustmentPreview(
+        target_notional="2000", account_address=ADDRESS_LOWER, config_revision=configured,
+    )
+    assert body.max_slippage_bps == 10
+
+
 def test_custom_slippage_reaches_cli_and_report_must_confirm_it(configured):
     descriptor = next(item for item in pairs.load_pairs()[1] if item["id"] == "nbis-crwv")
-    argv = adjustments._base_argv(descriptor, ADDRESS_LOWER, Decimal("2000"), "adjust", max_slippage_bps=10)
-    assert argv[argv.index("--max-slippage-bps") + 1] == "10"
+    argv = adjustments._base_argv(descriptor, ADDRESS_LOWER, Decimal("2000"), "adjust", max_slippage_bps=20)
+    assert argv[argv.index("--max-slippage-bps") + 1] == "20"
     assert "--active-accounts-checked" in argv
     for payload in (report(configured), {key: value for key, value in report(configured).items() if key != "max_slippage_bps"}):
         with pytest.raises(adjustments.AdjustmentError, match="未确认本次最大滑点"):
-            adjustments._parse_report(json.dumps(payload), descriptor, ADDRESS_LOWER, Decimal("2000"), max_slippage_bps=10)
-    payload = {**report(configured), "max_slippage_bps": 10}
-    assert adjustments._parse_report(json.dumps(payload), descriptor, ADDRESS_LOWER, Decimal("2000"), max_slippage_bps=10) == payload
+            adjustments._parse_report(json.dumps(payload), descriptor, ADDRESS_LOWER, Decimal("2000"), max_slippage_bps=20)
+    payload = {**report(configured), "max_slippage_bps": 20}
+    assert adjustments._parse_report(json.dumps(payload), descriptor, ADDRESS_LOWER, Decimal("2000"), max_slippage_bps=20) == payload
 
 
 def test_custom_weights_reach_cli_and_bind_result_identity(configured) -> None:
@@ -303,6 +313,25 @@ def browser_report(revision: str, status: str = "prepared") -> dict:
         "action_id": ACTION_ID,
         "expected_signer": API_WALLET,
     }
+
+
+def test_pre_send_unknown_allows_only_zero_not_required_legs() -> None:
+    row = {"action_id": None, "result": {"legs": [
+        {"status": "not_required", "action": "none", "order_qty": "0", "confirmed_qty": "0", "cloid": None, "nonce": None, "oid": None},
+        {"status": "prepared", "confirmed_qty": "0", "cloid": None, "nonce": None, "oid": None},
+    ]}}
+    managed._require_pre_send_unknown(row)
+
+    for changes in (
+        {"action": "buy"},
+        {"order_qty": "1"},
+        {"oid": 123},
+        {"confirmed_qty": "1"},
+    ):
+        invalid = json.loads(json.dumps(row))
+        invalid["result"]["legs"][0].update(changes)
+        with pytest.raises(managed.wallets.WalletError):
+            managed._require_pre_send_unknown(invalid)
 
 
 def test_browser_prepare_needs_no_server_secret(configured, monkeypatch) -> None:

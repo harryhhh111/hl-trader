@@ -147,6 +147,7 @@ export interface HlManagedWallet {
   created_at: string | null;
   updated_at: string | null;
   active_execution: { request_id: string; status: 'running' | 'unknown' } | null;
+  recovery_execution: { request_id: string; status: 'incomplete' } | null;
 }
 
 export interface HlWalletChallenge {

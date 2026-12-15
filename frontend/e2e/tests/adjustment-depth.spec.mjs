@@ -40,18 +40,18 @@ async function setup(page) {
   return { dialog, requests, setAsk: value => { ask = value; } };
 }
 
-test("滑点默认0.05%，深度明细展示，修改后重新预览", async ({ page }) => {
+test("滑点默认0.10%，深度明细展示，修改后重新预览", async ({ page }) => {
   const { dialog, requests } = await setup(page);
-  await expect(dialog.getByLabel("最大允许滑点")).toHaveValue("5");
+  await expect(dialog.getByLabel("最大允许滑点")).toHaveValue("10");
   await dialog.getByRole("button", { name: "预览调仓差额" }).click();
   await expect(dialog.getByText("xyz:NBIS 深度检查通过")).toBeVisible();
   await expect(dialog.getByText("需求 20 / 限价内可见数量 1000")).toBeVisible();
-  expect(requests.at(-1).max_slippage_bps).toBe(5);
-  await dialog.getByLabel("最大允许滑点").selectOption("10");
+  expect(requests.at(-1).max_slippage_bps).toBe(10);
+  await dialog.getByLabel("最大允许滑点").selectOption("20");
   await expect(dialog.getByText("调仓预览（未下单）")).toHaveCount(0);
   await dialog.getByRole("button", { name: "预览调仓差额" }).click();
-  await expect(dialog.getByText("预计均价 100.01 · 保护价 100.100")).toBeVisible();
-  expect(requests.at(-1).max_slippage_bps).toBe(10);
+  await expect(dialog.getByText("预计均价 100.01 · 保护价 100.200")).toBeVisible();
+  expect(requests.at(-1).max_slippage_bps).toBe(20);
 });
 
 test("限价内盘口变化保留预览，超出保护价才标记过期", async ({ page }) => {
@@ -61,6 +61,6 @@ test("限价内盘口变化保留预览，超出保护价才标记过期", async
   setAsk("100.02");
   await expect(dialog.getByText("卖 100.02", { exact: true })).toBeVisible({ timeout: 9000 });
   await expect(dialog.getByText(/当前预览已过期/)).toHaveCount(0);
-  setAsk("100.06");
+  setAsk("100.11");
   await expect(dialog.getByText(/当前预览已过期/)).toBeVisible({ timeout: 9000 });
 });

@@ -19,6 +19,18 @@ const actionLabel = (action: string, reducesPosition: boolean) => {
 };
 export const adjustmentLegReducesExposure = (leg: { reduce_only: boolean; reduces_position?: boolean }) => leg.reduces_position ?? leg.reduce_only;
 
+export const adjustmentHasConfirmedFill = (report: HlAdjustmentReport | null) => report != null
+  && report.legs.some((leg) => Number(leg.confirmed_qty) > 0);
+
+export const canResolveManagedAdjustmentNotSent = (report: HlAdjustmentReport | null) => report != null
+  && report.managed_status === 'unknown'
+  && report.action_id == null
+  && report.legs.every((leg) => {
+    const notRequired = leg.status === 'not_required' && leg.action === 'none' && Number(leg.order_qty) === 0;
+    return (['prepared', 'not_sent'].includes(leg.status) || notRequired)
+      && leg.cloid == null && leg.nonce == null && leg.oid == null && Number(leg.confirmed_qty) === 0;
+  });
+
 export function PositionAdjustment({ descriptor, configRevision, initialTarget = '2000', buttonLabel = '调整仓位', legIndices }: {
   descriptor: HlPairDescriptor;
   configRevision: string;
@@ -30,16 +42,17 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
   const [open, setOpen] = useState(false);
   const [target, setTarget] = useState(initialTarget);
   const [targetWeights, setTargetWeights] = useState<[string, string]>(descriptor.target_leg_weights);
-  const [slippageBps, setSlippageBps] = useState(5);
+  const [slippageBps, setSlippageBps] = useState(10);
   const [confirmation, setConfirmation] = useState('');
   const [report, setReport] = useState<HlAdjustmentReport | null>(null);
+  const [recoveryHandled, setRecoveryHandled] = useState(false);
   const [actionError, setActionError] = useState('');
   const [progress, setProgress] = useState('');
   const account = descriptor.account_address;
   const managedWallet = useQuery({
     queryKey: ['hl-managed-wallet', descriptor.id, account],
     queryFn: () => hyperliquidPairsApi.managedWallet(descriptor.id, account ?? ''),
-    enabled: open && account != null,
+    enabled: account != null,
     retry: false,
     refetchOnWindowFocus: false,
   });
@@ -89,7 +102,10 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
     },
     onSuccess: async (result) => {
       setReport(result);
-      if (result.managed_status !== 'running') await refreshHyperliquid(qc, descriptor.id);
+      if (result.managed_status !== 'running') {
+        await qc.invalidateQueries({ queryKey: ['hl-managed-wallet', descriptor.id, account] });
+        await refreshHyperliquid(qc, descriptor.id);
+      }
     },
     onError: (error) => setActionError(errorText(error)),
     onSettled: () => setProgress(''),
@@ -108,31 +124,47 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
     },
   });
 
+  const reloadReport = useMutation({
+    mutationFn: async () => {
+      if (!report?.request_id) throw new Error('待核对 request_id 缺失');
+      return hyperliquidPairsApi.managedAdjustment(descriptor.id, report.request_id);
+    },
+    onSuccess: (result) => {
+      setReport(result);
+      setActionError('');
+    },
+    onError: (error) => setActionError(errorText(error)),
+  });
+
   useEffect(() => {
     setOpen(false);
     setTarget(initialTarget);
     setTargetWeights(descriptor.target_leg_weights);
     setReport(null);
+    setRecoveryHandled(false);
     setConfirmation('');
     setActionError('');
     setProgress('');
     preview.reset();
     managed.reset();
     resolveNotSent.reset();
+    reloadReport.reset();
   }, [descriptor.id, account, configRevision, initialTarget, legIndices]);
 
   const activeRequest = managedWallet.data?.active_execution;
+  const recoveryRequest = managedWallet.data?.recovery_execution;
+  const restoreRequest = activeRequest ?? recoveryRequest;
   useEffect(() => {
-    if (!open || report != null || !activeRequest) return;
+    if (!open || report != null || !restoreRequest || recoveryHandled) return;
     let active = true;
-    void hyperliquidPairsApi.managedAdjustment(descriptor.id, activeRequest.request_id).then((result) => {
+    void hyperliquidPairsApi.managedAdjustment(descriptor.id, restoreRequest.request_id).then((result) => {
       if (!active) return;
       setReport(result);
     }).catch((error) => {
       if (active) setActionError(errorText(error));
     });
     return () => { active = false; };
-  }, [activeRequest, descriptor.id, open, report]);
+  }, [restoreRequest, descriptor.id, open, report, recoveryHandled]);
 
   useEffect(() => {
     if (report?.managed_status !== 'running' || !report.request_id) return;
@@ -141,7 +173,10 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
       void hyperliquidPairsApi.managedAdjustment(descriptor.id, report.request_id!).then(async (result) => {
         if (!active) return;
         setReport(result);
-        if (result.managed_status !== 'running') await refreshHyperliquid(qc, descriptor.id);
+        if (result.managed_status !== 'running') {
+          await qc.invalidateQueries({ queryKey: ['hl-managed-wallet', descriptor.id, account] });
+          await refreshHyperliquid(qc, descriptor.id);
+        }
       }).catch((error) => {
         if (active) setActionError(errorText(error));
       });
@@ -154,16 +189,24 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
 
   const requestPreview = (event: FormEvent) => {
     event.preventDefault();
+    setRecoveryHandled(true);
     setReport(null);
     setConfirmation('');
     setActionError('');
     preview.mutate();
   };
-  const busy = preview.isPending || managed.isPending || resolveNotSent.isPending || report?.managed_status === 'running';
-  const canResolveNotSent = report?.managed_status === 'unknown'
-    && report.action_id == null
-    && report.legs.every((leg) => ['prepared', 'not_sent'].includes(leg.status)
-      && leg.cloid == null && leg.nonce == null && leg.oid == null && Number(leg.confirmed_qty) === 0);
+  const busy = preview.isPending || managed.isPending || resolveNotSent.isPending || reloadReport.isPending || report?.managed_status === 'running';
+  const canResolveNotSent = canResolveManagedAdjustmentNotSent(report);
+  const hasConfirmedFill = adjustmentHasConfirmedFill(report);
+  const hasUnfinishedOrder = report?.legs.some((leg) => Number(leg.order_qty) > 0 && leg.status !== 'filled') ?? false;
+  const needsRecovery = report == null ? recoveryRequest != null : report.status === 'incomplete';
+  const recoveryPreview = () => {
+    setRecoveryHandled(true);
+    setReport(null);
+    setConfirmation('');
+    setActionError('');
+    preview.mutate();
+  };
   const isExecutionResult = report != null && (
     !['preview', 'prepared'].includes(report.status)
     || ['failed', 'unknown', 'succeeded', 'incomplete'].includes(report.managed_status ?? '')
@@ -212,13 +255,18 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
 
   return (
     <>
-      <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}>
-        <SlidersHorizontal className="mr-2 h-4 w-4" />{buttonLabel}
+      <Button type="button" size="sm" variant={needsRecovery ? 'destructive' : 'outline'} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}>
+        <SlidersHorizontal className="mr-2 h-4 w-4" />{needsRecovery ? '处理未完成调仓' : buttonLabel}
       </Button>
+      {needsRecovery && !open && (
+        <button type="button" className="block text-left text-xs font-medium text-rose-600 underline underline-offset-4" onClick={() => setOpen(true)}>
+          {hasConfirmedFill ? '上次调仓已有成交但未完成，点击查看处理流程' : '有未完成调仓，点击查看处理流程'}
+        </button>
+      )}
       <Dialog
         open={open}
         onOpenChange={(nextOpen) => {
-          if (!busy || nextOpen) setOpen(nextOpen);
+          if (!busy || isExecutionResult || nextOpen) setOpen(nextOpen);
         }}
         title={legIndices == null ? '调整两腿仓位' : '调整指定腿仓位'}
         className="max-w-4xl"
@@ -246,6 +294,7 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
                 <span>目标名义比例（{descriptor.coins[0]} : {descriptor.coins[1]}）</span>
                 <select aria-label="目标名义比例" className="h-10 rounded-md border bg-background px-3" value={targetWeights.join(':')} disabled={busy} onChange={(event) => {
                   setTargetWeights(event.target.value.split(':') as [string, string]);
+                  setRecoveryHandled(true);
                   setReport(null);
                   setConfirmation('');
                   setActionError('');
@@ -257,7 +306,7 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
               <label className="grid w-full gap-1 text-sm sm:w-auto">
                 <span>最大允许滑点</span>
                 <select aria-label="最大允许滑点" className="h-10 rounded-md border bg-background px-3" value={slippageBps} disabled={busy} onChange={(event) => {
-                  setSlippageBps(Number(event.target.value)); setReport(null); setConfirmation(''); preview.reset();
+                  setSlippageBps(Number(event.target.value)); setRecoveryHandled(true); setReport(null); setConfirmation(''); preview.reset();
                 }}>
                   {[2, 5, 10, 20, 50].map((bps) => <option key={bps} value={bps}>{(bps / 100).toFixed(2)}%</option>)}
                 </select>
@@ -274,6 +323,7 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
                   disabled={busy}
                   onChange={(event) => {
                     setTarget(event.target.value);
+                    setRecoveryHandled(true);
                     setReport(null);
                     setActionError('');
                   }}
@@ -290,7 +340,7 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
             data={preflight.data} error={preflight.error} loading={preflight.isPending} refreshing={preflight.isFetching}
             busy={busy} onRefresh={() => void preflight.refetch()} onSettingsChanged={settingsChanged} />}
 
-          <p className="text-xs text-muted-foreground">每腿保护价受计划中间价 ±{(slippageBps / 100).toFixed(2)}% 限制，预览和发送前均检查整笔数量的可见盘口深度。托管执行会按最新盘口重算计划；深度检查通过仍可能因行情变化而部分成交。</p>
+          <p className="text-xs text-muted-foreground">每腿保护价受计划中间价 ±{(slippageBps / 100).toFixed(2)}% 限制。托管执行会先复核所有待下单腿的整笔可见深度，再在同一批量 IOC 请求中提交；同批提交不保证原子成交，仍会逐腿核对结果。</p>
           <section aria-label="实时盘口" className="rounded-md border p-3 text-sm">
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium">实时盘口（每 5 秒更新）</span>
@@ -348,6 +398,16 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
                   ))}</tbody>
                 </table>
               </div>
+              {isExecutionResult && report.legs.some((leg) => leg.cloid != null || leg.oid != null) && (
+                <div className="space-y-1 rounded-md bg-muted/40 p-3 text-xs" aria-label="订单核对标识">
+                  <p className="font-medium">订单核对标识</p>
+                  {report.legs.map((leg) => (leg.cloid != null || leg.oid != null) && (
+                    <p key={leg.coin} className="break-all font-mono">
+                      {leg.coin} · cloid {leg.cloid ?? '—'} · 订单 ID {leg.oid ?? '—'}
+                    </p>
+                  ))}
+                </div>
+              )}
               <div className="grid gap-2 sm:grid-cols-2" aria-label="盘口深度检查">{report.legs.map((leg) => leg.depth && (
                 <div key={leg.coin} className="rounded bg-muted/40 p-2 text-xs">
                   <span className="font-medium">{leg.coin} 深度检查通过</span>
@@ -378,17 +438,41 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
               {progress && <p className="text-sm text-sky-600" role="status">{progress}</p>}
               {actionError && <p className="text-sm text-rose-600" role="alert">{actionError}</p>}
               {report.status === 'unknown' && <div className="space-y-2 text-sm">
-                <p className="text-rose-600">禁止直接重试。请先按 request_id、action ID、cloid 和交易所实际持仓人工核对。</p>
-                {canResolveNotSent && <div className="space-y-2 rounded-md bg-amber-500/10 p-3">
+                <p className="text-rose-600">禁止直接重试。先完成原请求核对，再处理最新仓位差额。</p>
+                {canResolveNotSent ? <div className="space-y-2 rounded-md bg-amber-500/10 p-3">
                   <p className="text-amber-700">本次动作 ID 和订单标识均为空。服务端可核对是否确实没有执行回执；确认未发送后会标记为未执行并解除阻塞，不会取消或发送任何订单。</p>
                   <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => resolveNotSent.mutate()}>
                     {resolveNotSent.isPending ? '正在核对回执…' : '核对未发送并解除阻塞'}
                   </Button>
                   {resolveNotSent.isError && <p className="text-rose-600" role="alert">{errorText(resolveNotSent.error)}</p>}
+                </div> : <div className="space-y-2 rounded-md border border-rose-200 bg-rose-500/5 p-3" role="alert">
+                  <p className="font-medium text-rose-700">该请求已有动作或订单标识，不能直接重新下单。</p>
+                  <ol className="list-decimal space-y-1 pl-5 text-muted-foreground">
+                    <li>重新读取原 request_id，保留本页显示的 cloid 和订单 ID。</li>
+                    <li>按这些标识核对交易所订单、成交和实际持仓；本操作只读，不会取消或发送订单。</li>
+                    <li>核对完成前可以继续查看仓位，但不能提交新的调仓；确认终局后再从最新仓位预览差额。</li>
+                  </ol>
+                  <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => reloadReport.mutate()}>
+                    {reloadReport.isPending ? '正在读取原请求…' : '重新读取原请求'}
+                  </Button>
                 </div>}
               </div>}
-              {report.status === 'incomplete' && report.managed_status !== 'failed' && <p className="text-sm text-amber-600">部分订单未全部成交。可重新预览实际差额，但不会自动补单。</p>}
-              {report.managed_status === 'failed' && <p className="text-sm text-amber-600">本次请求在发送前失败，没有执行订单。</p>}
+              {report.status === 'incomplete' && <div className="space-y-2 rounded-md border border-amber-300 bg-amber-500/10 p-3 text-sm" role="alert">
+                <p className="font-medium text-amber-800">
+                  {hasConfirmedFill
+                    ? hasUnfinishedOrder ? '已有成交但调仓未完成，需要处理剩余仓位' : '已有成交，实际仓位仍需核对'
+                    : report.managed_status === 'failed' ? '本次请求在发送前失败，没有执行订单' : '订单未全部成交，本次没有已确认成交'}
+                </p>
+                <p className="text-muted-foreground">
+                  {hasConfirmedFill
+                    ? '不要重复执行原请求。重新预览会先读取最新实际仓位，只计算当前差额，不会自动追单或反向补偿。'
+                    : '可以直接按最新盘口重新预览；本请求已结束，不会阻塞新的预览。'}
+                </p>
+                <Button type="button" size="sm" variant="outline" disabled={busy || !managedWallet.data?.configured} onClick={recoveryPreview}>
+                  {preview.isPending ? '正在读取最新仓位…' : hasConfirmedFill ? '按最新仓位预览补差' : '按最新盘口重新预览'}
+                </Button>
+                {hasConfirmedFill && <p className="text-xs text-muted-foreground">若不打算继续原目标，可先把基准目标改为希望保留的名义，再预览；减仓会按最新仓位计算。</p>}
+              </div>}
             </div>
           )}
         </div>
