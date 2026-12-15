@@ -400,6 +400,7 @@ fn short_reason(e: &AdapterError) -> &'static str {
         AdapterError::Validation(_) => "参数校验失败",
         AdapterError::Unknown(_) => "网络错误或超时",
         AdapterError::Permission(_) => "无权限",
+        AdapterError::Rejected(_) => "交易所拒绝请求",
         AdapterError::BadResponse(_) => "响应格式无法识别",
         AdapterError::UnknownCoin(_) => "交易对不存在",
         AdapterError::Clock(_) => "系统时间异常",

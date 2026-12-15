@@ -544,6 +544,7 @@ pub(crate) async fn send_leg<M: OrderMarket>(
         // HTTP 401/403：交易所明确拒绝、订单确定未提交，与拒单同等处理
         // （与 order 命令口径一致）；429/限流等仍走上方/下方 Unknown（保守）。
         Err(AdapterError::Permission(m)) => LegResult::Rejected(format!("权限拒绝: {m}")),
+        Err(AdapterError::Rejected(m)) => LegResult::Rejected(m),
         Err(e) => LegResult::Unknown(e.to_string()),
     }
 }

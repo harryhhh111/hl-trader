@@ -954,6 +954,11 @@ async fn cmd_order(
             eprintln!("rejected: {msg}");
             ExitCode::from(EXIT_ERROR)
         }
+        Err(AdapterError::Rejected(msg)) => {
+            guard.update(ReceiptState::Rejected, None, Some(msg.clone()));
+            eprintln!("rejected: {msg}");
+            ExitCode::from(EXIT_ERROR)
+        }
         Err(AdapterError::Permission(msg)) => {
             guard.update(ReceiptState::Unknown, None, Some(msg.clone()));
             eprintln!("rejected-permission: {msg}");

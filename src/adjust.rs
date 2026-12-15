@@ -614,13 +614,18 @@ async fn build_plan(
             )));
         }
         let delta = target_size - current_size;
-        let (mut action, mut order_qty, reduces_position) = if delta > Decimal::ZERO {
+        let (mut action, mut order_qty, mut reduces_position) = if delta > Decimal::ZERO {
             (if index == 0 { "buy" } else { "sell" }, delta, false)
         } else if delta < Decimal::ZERO {
             (if index == 0 { "sell" } else { "buy" }, -delta, true)
         } else {
             ("none", Decimal::ZERO, false)
         };
+        order_qty = pair::floor_qty(order_qty, market.sz_decimals());
+        if order_qty == Decimal::ZERO {
+            action = "none";
+            reduces_position = false;
+        }
         let reduce_only = reduces_position && market.kind() == config::LegKind::Perp;
         let mut protect = if order_qty > Decimal::ZERO {
             execution_price::limit_price(market, action == "buy", mid, request.max_slippage_bps)
@@ -845,6 +850,23 @@ fn apply_leg_result(leg: &mut AdjustmentLeg, result: LegResult) {
     }
 }
 
+fn ensure_order_precision(
+    report: &AdjustmentReport,
+    markets: &[TradeMarket],
+) -> Result<(), AdjustError> {
+    for (leg, market) in report.legs.iter().zip(markets) {
+        if leg.order_qty > Decimal::ZERO
+            && pair::floor_qty(leg.order_qty, market.sz_decimals()) != leg.order_qty
+        {
+            return Err(AdjustError::Refused(format!(
+                "{} 下单数量精度校验失败，未发送订单",
+                market.coin()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn run_adjust(
     adapter: &Adapter,
     signer: Option<&PrivateKeySigner>,
@@ -874,6 +896,7 @@ pub async fn run_adjust(
         None
     };
     let plan = build_plan(adapter, request, action_id).await?;
+    ensure_order_precision(&plan.report, &plan.markets)?;
     let mut report = plan.report;
     if report.legs.iter().all(|leg| leg.order_qty == Decimal::ZERO) {
         report.status = if execute {
@@ -986,7 +1009,10 @@ pub async fn run_adjust(
             }
         }
         Err(error) => {
-            let rejected = matches!(error, AdapterError::Permission(_));
+            let rejected = matches!(
+                error,
+                AdapterError::Permission(_) | AdapterError::Rejected(_)
+            );
             let detail = error.to_string();
             for index in &order_indices {
                 let leg = &mut report.legs[*index];
@@ -1174,6 +1200,7 @@ pub async fn prepare_browser_adjustment(
     check_prior(&store, request)?;
     let action_id = Some(format!("adjust-{}", cloid_hex(new_cloid()?)));
     let plan = build_plan(adapter, request, action_id).await?;
+    ensure_order_precision(&plan.report, &plan.markets)?;
     let mut report = plan.report;
     report.expected_signer = Some(format!("{expected_signer}").to_lowercase());
     if report.legs.iter().all(|leg| leg.order_qty == Decimal::ZERO) {
@@ -1247,6 +1274,7 @@ fn classify_place_result(result: Result<PlaceOutcome, AdapterError>, qty: Decima
         Err(AdapterError::Permission(message)) => {
             LegResult::Rejected(format!("权限拒绝: {message}"))
         }
+        Err(AdapterError::Rejected(message)) => LegResult::Rejected(message),
         Err(error) => LegResult::Unknown(error.to_string()),
     }
 }
@@ -1750,6 +1778,10 @@ mod tests {
     }
 
     async fn mixed_setup(usdc: &str) -> (MockServer, Fixture) {
+        mixed_setup_with_ubtc(usdc, "0.02").await
+    }
+
+    async fn mixed_setup_with_ubtc(usdc: &str, initial_ubtc: &str) -> (MockServer, Fixture) {
         let server = MockServer::start_async().await;
         server.mock(|when, then| {
             when.method(httpmock::Method::POST)
@@ -1779,17 +1811,19 @@ mod tests {
         let perp_filled = Arc::new(AtomicBool::new(false));
         let filled_flag = spot_filled.clone();
         let quote = usdc.to_string();
+        let initial_ubtc = initial_ubtc.to_string();
         server.mock(move |when, then| {
             when.method(httpmock::Method::POST)
                 .path("/info")
                 .body_includes("spotClearinghouseState");
             let filled = filled_flag.clone();
             let quote = quote.clone();
+            let initial_ubtc = initial_ubtc.clone();
             then.respond_with(move |_| {
                 let ubtc = if filled.load(Ordering::SeqCst) {
-                    "0.039999"
+                    "0.039999".to_string()
                 } else {
-                    "0.02"
+                    initial_ubtc.clone()
                 };
                 httpmock::HttpMockResponse::builder()
                     .status(200)
@@ -2086,6 +2120,42 @@ mod tests {
         assert_eq!(expected, "0.010482657".parse().unwrap());
         assert_eq!(base_fee, "0.000007343".parse().unwrap());
         assert!(expected_after_fill(&production_leg, Decimal::ZERO, &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn spot_fee_balance_delta_is_floored_to_lot_size() {
+        let (_server, fixture) = mixed_setup_with_ubtc("10000", "0.0210052861").await;
+        let mut request = fixture.request();
+        request.target_notional = "1341.5".parse().unwrap();
+        let report = run_adjust(
+            &Adapter::with_base_url(&_server.base_url()),
+            None,
+            &request,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.legs[0].current_size, "0.0210052861".parse().unwrap());
+        assert_eq!(report.legs[0].target_size, "0.02683".parse().unwrap());
+        assert_eq!(report.legs[0].order_qty, "0.00582".parse().unwrap());
+        assert_eq!(report.legs[0].action, "buy");
+    }
+
+    #[tokio::test]
+    async fn sub_lot_balance_delta_becomes_no_action() {
+        let (server, fixture) = mixed_setup_with_ubtc("10000", "0.0400000001").await;
+        let report = run_adjust(
+            &Adapter::with_base_url(&server.base_url()),
+            None,
+            &fixture.request(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.legs[0].order_qty, Decimal::ZERO);
+        assert_eq!(report.legs[0].action, "none");
+        assert_eq!(report.legs[0].status, AdjustmentLegStatus::NotRequired);
+        assert!(!report.legs[0].reduces_position);
     }
 
     #[tokio::test]
@@ -2391,6 +2461,39 @@ mod tests {
         assert_eq!(report.legs[0].status, AdjustmentLegStatus::Rejected);
         assert_eq!(report.legs[1].status, AdjustmentLegStatus::Filled);
         assert_eq!(report.legs[1].confirmed_qty, Decimal::TEN);
+        assert_eq!(exchange.calls(), 1);
+        let preview = run_adjust(&adapter, None, &fixture.request(), false)
+            .await
+            .unwrap();
+        assert_eq!(preview.status, AdjustmentStatus::Preview);
+    }
+
+    #[tokio::test]
+    async fn batch_deserialization_rejection_is_known_and_allows_fresh_preview() {
+        let (server, fixture) = setup(vec![account("250", "-30")]).await;
+        let exchange = server.mock(|when, then| {
+            when.method(httpmock::Method::POST).path("/exchange");
+            then.status(422).body(
+                "Failed to deserialize the JSON body into the target type: action: Invalid number of decimals at line 1 column 310",
+            );
+        });
+        let adapter = Adapter::with_base_url(&server.base_url());
+        let report = run_adjust(&adapter, Some(&signer()), &fixture.request(), true)
+            .await
+            .unwrap();
+        assert_eq!(report.status, AdjustmentStatus::Incomplete);
+        assert!(
+            report
+                .legs
+                .iter()
+                .all(|leg| leg.status == AdjustmentLegStatus::Rejected)
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("Invalid number of decimals"))
+        );
         assert_eq!(exchange.calls(), 1);
         let preview = run_adjust(&adapter, None, &fixture.request(), false)
             .await

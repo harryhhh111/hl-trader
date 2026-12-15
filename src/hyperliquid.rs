@@ -40,6 +40,8 @@ pub enum AdapterError {
     Unknown(String),
     #[error("无权限（签名地址可能不是该账户的授权 agent）: {0}")]
     Permission(String),
+    #[error("交易所拒绝请求，订单未被接受: {0}")]
+    Rejected(String),
     #[error("响应格式无法识别（结果未知）: {0}")]
     BadResponse(String),
     #[error("市场元数据中找不到交易对 {0}")]
@@ -110,6 +112,11 @@ fn classify_message(msg: &str, _is_write: bool) -> AdapterError {
     }
     if msg.starts_with("HTTP 401") || msg.starts_with("HTTP 403") {
         return AdapterError::Permission(msg.to_string());
+    }
+    if msg.starts_with("HTTP 422")
+        && lower.contains("failed to deserialize the json body into the target type: action:")
+    {
+        return AdapterError::Rejected(msg.to_string());
     }
     if msg.starts_with("HTTP") {
         return AdapterError::Unknown(format!("HTTP 层错误: {msg}"));
@@ -1394,6 +1401,30 @@ mod tests {
         };
         let err = a.place_order(&test_signer(), &intent).await.unwrap_err();
         assert!(matches!(err, AdapterError::Unknown(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn place_http_422_action_deserialization_is_rejected() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(httpmock::Method::POST).path("/exchange");
+            then.status(422).body(
+                "Failed to deserialize the JSON body into the target type: action: Invalid number of decimals at line 1 column 310",
+            );
+        });
+        let a = Adapter::with_base_url(&server.base_url());
+        let intent = OrderIntent {
+            asset: 10142,
+            buy: true,
+            price: Decimal::new(44759, 0),
+            size: Decimal::new(58247139, 10),
+            cloid: cloid_ones(),
+            tif: TimeInForce::Ioc,
+            reduce_only: false,
+        };
+        let err = a.place_order(&test_signer(), &intent).await.unwrap_err();
+        assert!(matches!(err, AdapterError::Rejected(_)), "got {err:?}");
+        assert!(err.to_string().contains("Invalid number of decimals"));
     }
 
     #[tokio::test]
