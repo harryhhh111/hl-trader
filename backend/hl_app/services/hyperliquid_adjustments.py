@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -159,12 +160,12 @@ def _invoke(
     report = _parse_report(stdout, descriptor, account, target, config_revision, leg_indices, expected_slippage)
     if report is not None:
         return report
+    detail = stderr.strip().removeprefix("错误: ").removeprefix("失败: ")[:500]
     if proc.returncode == 2:
-        detail = stderr.strip().removeprefix("错误: ")[:500]
         raise AdjustmentError(422, detail or "调仓请求被拒绝")
     if execute:
         raise AdjustmentError(503, "调仓执行器未能返回可信结果；订单状态可能未知，请先核对，禁止直接重试")
-    raise AdjustmentError(503, "调仓预览或签名准备失败，请稍后重试")
+    raise AdjustmentError(503, f"调仓预览失败：{detail}" if detail else "调仓预览失败：执行器未返回结果")
 
 
 def _base_argv(
@@ -209,6 +210,16 @@ def _run(
             raise AdjustmentError(503, "真实调仓未开启或 agent/回执目录未配置")
         secret_file = os.environ["HL_APP_AGENT_SECRET_FILE"].strip()
         argv.extend(["--secret-file", secret_file, "--state-dir", _state_dir(), "--execute"])
+    if not execute:
+        for attempt in range(2):
+            try:
+                if selected == [0, 1]:
+                    return _invoke(argv, descriptor, account, target, execute)
+                return _invoke(argv, descriptor, account, target, execute, leg_indices=selected)
+            except AdjustmentError as exc:
+                if exc.status_code < 500 or exc.detail.endswith("超时") or attempt == 1:
+                    raise
+                time.sleep(0.2)
     if selected == [0, 1]:
         return _invoke(argv, descriptor, account, target, execute)
     return _invoke(argv, descriptor, account, target, execute, leg_indices=selected)
