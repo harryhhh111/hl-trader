@@ -1,19 +1,18 @@
-import { useQuery } from '@tanstack/react-query';
-
 import { Button } from '@/components/ui/button';
-import { hyperliquidPairsApi } from '@/lib/api/client';
+import { ApiError, hyperliquidPairsApi } from '@/lib/api/client';
 import type { HlOrderPreflight, HlPairDescriptor } from '@/lib/types/hyperliquid';
 import { formatTime } from './format';
 import { LeverageAdjustment } from './leverage-adjustment';
+
+const errorText = (error: unknown) => error instanceof ApiError ? error.detail || error.message : error instanceof Error ? error.message : '请求失败';
 
 export function preflightQueryOptions(descriptor: HlPairDescriptor, revision: string) {
   return {
     queryKey: ['hl-preflight', revision, descriptor.id, descriptor.account_address] as const,
     queryFn: () => hyperliquidPairsApi.adjustmentPreflight(descriptor.id, descriptor.account_address ?? '', revision),
     staleTime: 0,
-    retry: false as const,
-    refetchInterval: 10_000,
-    refetchIntervalInBackground: false,
+    retry: 1,
+    refetchInterval: false as const,
   };
 }
 
@@ -35,10 +34,10 @@ export function OrderPreflightPanel({ descriptor, configRevision, data, error, l
     </div>
     <p className="text-xs text-muted-foreground">逐合约设置杠杆上限为 3x；支持全仓的合约须使用 Cross。仅支持逐仓的市场作为例外。修改需手动确认，修改后请重新预览订单。</p>
     {loading && <p role="status">正在读取保证金模式和杠杆…</p>}
-    {!!error && <p role="alert" className="text-rose-600">检查失败，禁止增仓；可以重试检查，只减仓和平仓仍可操作。</p>}
+    {!!error && <p role="alert" className="text-amber-600">检查暂时不可用：{errorText(error)}。可以重新检查，也可以继续下单；发送前会再校验。</p>}
     {data && <>
       <p className={!error && data.ready_for_increase ? 'text-emerald-600' : 'text-amber-600'}>
-        {error ? '以下为上次数据，不能用于增仓' : data.ready_for_increase ? '两腿检查通过，可继续预览并确认订单' : '检查未通过，请手动修改后再增仓'}
+        {error ? '以下为上次成功数据，仅供参考' : data.ready_for_increase ? '两腿检查通过，可继续预览并确认订单' : '当前设置不符合增仓规则，可修改或直接查看下单时的校验结果'}
         <span className="ml-2 text-xs text-muted-foreground">查询于 {formatTime(data.queried_at)}</span>
       </p>
       <div className="grid gap-2 sm:grid-cols-2">
@@ -47,7 +46,7 @@ export function OrderPreflightPanel({ descriptor, configRevision, data, error, l
             <span className="font-medium">{leg.coin}{leg.market_type === 'spot' && <span className="ml-2 text-xs text-muted-foreground">现货</span>}</span>
             {leg.market_type !== 'spot' && <LeverageAdjustment descriptor={descriptor} configRevision={configRevision} coin={leg.coin}
               currentLeverage={leg.leverage} currentMode={leg.margin_mode as 'cross' | 'isolated'} maxLeverage={leg.market_max_leverage}
-              crossAvailable={leg.cross_available} onSettingsChanged={onSettingsChanged} disabled={busy || !!error} />}
+              crossAvailable={leg.cross_available} onSettingsChanged={onSettingsChanged} disabled={busy} />}
           </div>
           {leg.market_type === 'spot' ? <>
             <p>资产类型 <span className="font-mono">Spot（现货）</span></p>
@@ -63,11 +62,4 @@ export function OrderPreflightPanel({ descriptor, configRevision, data, error, l
       </div>
     </>}
   </section>;
-}
-
-export function PairOrderPreflight({ descriptor, configRevision }: { descriptor: HlPairDescriptor; configRevision: string }) {
-  const query = useQuery({ ...preflightQueryOptions(descriptor, configRevision), enabled: descriptor.account_address != null });
-  if (descriptor.account_address == null) return null;
-  return <OrderPreflightPanel descriptor={descriptor} configRevision={configRevision} data={query.data} error={query.error}
-    loading={query.isPending} refreshing={query.isFetching} onRefresh={() => void query.refetch()} />;
 }

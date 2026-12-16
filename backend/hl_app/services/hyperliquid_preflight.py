@@ -84,11 +84,12 @@ def get_preflight(
     with _processes:
         try:
             proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            stdout, _stderr = communicate_bounded(proc, 30)
+            stdout, stderr = communicate_bounded(proc, 30)
         except (OSError, HyperliquidUnavailable) as exc:
-            raise adjustments.AdjustmentError(503, "下单前检查超时或中断，禁止增仓") from exc
+            raise adjustments.AdjustmentError(503, "下单前检查超时或中断") from exc
         if proc.returncode != 0:
-            raise adjustments.AdjustmentError(503, "无法读取最新保证金或杠杆，禁止增仓")
+            detail = stderr.strip().removeprefix("错误: ").removeprefix("失败: ")[:500]
+            raise adjustments.AdjustmentError(503, f"下单前检查失败：{detail}" if detail else "下单前检查失败")
         try:
             payload = json.loads(stdout)
         except json.JSONDecodeError as exc:

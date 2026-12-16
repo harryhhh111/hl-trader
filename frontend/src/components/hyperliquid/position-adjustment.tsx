@@ -73,7 +73,6 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
       if (!report?.request_id || report.wallet_version == null) {
         throw new Error('托管调仓预览身份缺失，请重新预览');
       }
-      await requirePreflight();
       setActionError('');
       setProgress('正在使用托管 API Wallet 执行并核对成交…');
       const request = {
@@ -224,15 +223,6 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
     ...preflightQueryOptions(descriptor, configRevision),
     enabled: open && account != null && !busy,
   });
-  const needsIncrease = report == null || report.legs.some((leg) => !adjustmentLegReducesExposure(leg) && Number(leg.order_qty) > 0);
-  const policyBlocked = needsIncrease && (preflight.isPending || preflight.isError || !preflight.data?.ready_for_increase);
-  const requirePreflight = async () => {
-    if (!needsIncrease) return;
-    const latest = await preflight.refetch();
-    if (latest.isError || !latest.data?.ready_for_increase) {
-      throw new Error('下单前检查未通过：请确认两腿均使用支持的模式且杠杆不超过 3x，再重新预览。');
-    }
-  };
   const settingsChanged = () => {
     if (isExecutionResult) return;
     setReport(null);
@@ -423,7 +413,7 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
                     <input aria-label="确认基准目标金额" className="w-full rounded-md border bg-background px-3 py-2 font-mono sm:w-52"
                       value={confirmation} onChange={(event) => setConfirmation(event.target.value)} disabled={busy} required />
                   </label>
-                  <Button type="button" variant="destructive" disabled={busy || stalePreview || policyBlocked || !managedWallet.data?.configured || confirmation.trim() !== target.trim()} onClick={() => managed.mutate()}>
+                  <Button type="button" variant="destructive" disabled={busy || stalePreview || !managedWallet.data?.configured || confirmation.trim() !== target.trim()} onClick={() => managed.mutate()}>
                     {managed.isPending || report.managed_status === 'running' ? '正在执行或查询原请求…' : '使用托管钱包下单'}
                   </Button>
                 </div>

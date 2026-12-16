@@ -85,9 +85,9 @@ test("Spot–Perp Pair 展示现货隔离、余额与不适用风控", async ({ 
   await expect(page.getByText("-4", { exact: true })).toBeVisible();
   await expect(page.getByText("+6", { exact: true }).first()).toBeVisible();
   await expect(page.getByLabel("整体止盈金额")).toHaveCount(0);
-  await expect(page.getByText("5000", { exact: true }).first()).toBeVisible();
   await page.getByRole("button", { name: "调整仓位", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "调整两腿仓位", exact: true });
+  await expect(dialog.getByText("5000", { exact: true })).toBeVisible();
   await expect(dialog.getByText("与其他 Pair 的 BTC 永续仓位分开", { exact: false })).toBeVisible();
   await expect(dialog.getByText("不会自动从永续账户划转", { exact: false })).toBeVisible();
 });
@@ -217,7 +217,9 @@ test("单合约杠杆展示并经人工确认完成托管调整", async ({ page 
   }));
   await login(page);
   await page.goto("/hyperliquid/pairs/nbis-crwv");
-  await page.getByRole("button", { name: "调整 xyz:NBIS 杠杆", exact: true }).click();
+  await page.getByRole("button", { name: "调整仓位", exact: true }).click();
+  const adjustmentDialog = page.getByRole("dialog", { name: "调整两腿仓位", exact: true });
+  await adjustmentDialog.getByRole("button", { name: "调整 xyz:NBIS 杠杆", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "调整 xyz:NBIS 杠杆", exact: true });
   await expect(dialog).toBeVisible();
   await dialog.getByLabel("目标杠杆").fill("2");

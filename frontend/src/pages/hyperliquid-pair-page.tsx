@@ -9,7 +9,6 @@ import { MarginTopUp, marginTopUpEstimate } from '@/components/hyperliquid/margi
 import { PositionAdjustment } from '@/components/hyperliquid/position-adjustment';
 import { PairRiskControls } from '@/components/hyperliquid/pair-risk-controls';
 import { RebalanceControls } from '@/components/hyperliquid/rebalance-controls';
-import { PairOrderPreflight } from '@/components/hyperliquid/order-preflight';
 import { TradeHistory } from '@/components/hyperliquid/trade-history';
 import { PageHeader } from '@/components/layout/page-header';
 import {
@@ -163,7 +162,7 @@ function DetailBody({ snapshot, configRevision }: { snapshot: HlPairSnapshot; co
         {positions.items == null
           ? <p className="text-muted-foreground">持仓不可用</p>
           : positions.items.length === 0
-            ? <p className="text-muted-foreground">无持仓（已确认空仓）；可在下方下单前检查中设置合约杠杆。</p>
+            ? <p className="text-muted-foreground">无持仓（已确认空仓）；可打开“调整仓位”设置合约杠杆。</p>
             : (
               <div className="overflow-x-auto">
                 <table className="w-full text-sm whitespace-nowrap">
@@ -194,7 +193,6 @@ function DetailBody({ snapshot, configRevision }: { snapshot: HlPairSnapshot; co
         <CardDescription>Spot–Perp 的现货成本与盈亏展示尚未完成独立风控验收，本期不开放基于该合计的 Pair 止盈止损；手动调仓与阈值再平衡仍可使用。</CardDescription>
       </CardHeader></Card> : <PairRiskControls descriptor={descriptor} configRevision={configRevision} />}
       <RebalanceControls descriptor={descriptor} configRevision={configRevision} />
-      <PairOrderPreflight descriptor={descriptor} configRevision={configRevision} />
 
       <BlockFrame title={`${first} / ${second} 比价`} block={ratio} hint="UTC 已收盘日线；缺失日期断线；30/90 天切换。">
         <RatioChart points={ratio.points} coins={descriptor.coins} />

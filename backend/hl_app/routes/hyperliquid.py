@@ -410,7 +410,7 @@ def adjustment_preflight(pair_id: str, account_address: str, config_revision: st
         raise _account_error(exc) from exc
     except Exception as exc:
         logger.exception("adjustment preflight unavailable")
-        raise HTTPException(503, "下单前检查暂不可用；禁止增仓，请稍后重新检查") from exc
+        raise HTTPException(503, "下单前检查暂不可用，请重新检查") from exc
 
 
 @router.post("/hyperliquid/pairs/{pair_id}/leverage/browser-prepare")

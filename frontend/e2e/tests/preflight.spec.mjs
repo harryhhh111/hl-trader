@@ -51,7 +51,7 @@ async function setup(page, settings) {
   return dialog;
 }
 
-test('超限和逐仓阻止增仓，手动修改遵守 3x 上限并清除旧预览', async ({ page }) => {
+test('超限和逐仓只提示不锁页面，手动修改遵守 3x 上限并清除旧预览', async ({ page }) => {
   const settings = { leverage: 4, mode: 'isolated' };
   let changes = 0;
   await page.route('**/api/v1/hyperliquid/pairs/nbis-crwv/leverage/managed-execute', (route) => {
@@ -63,8 +63,8 @@ test('超限和逐仓阻止增仓，手动修改遵守 3x 上限并清除旧预�
     return json(route, { status: 'succeeded', managed_status: 'succeeded', result: '已核对' });
   });
   const dialog = await setup(page, settings);
-  await expect(dialog.getByText('当前设置').first()).toContainText('4x');
-  await expect(dialog.getByRole('button', { name: '使用托管钱包下单', exact: true })).toBeDisabled();
+  await expect(dialog.getByText('4x', { exact: true }).first()).toBeVisible();
+  await expect(dialog.getByRole('button', { name: '使用托管钱包下单', exact: true })).toBeEnabled();
   await dialog.getByRole('button', { name: '调整 xyz:NBIS 杠杆', exact: true }).click();
   const editor = page.getByRole('dialog', { name: '调整 xyz:NBIS 杠杆', exact: true });
   await expect(editor.getByLabel('保证金模式')).toHaveValue('cross');
@@ -84,32 +84,41 @@ test('超限和逐仓阻止增仓，手动修改遵守 3x 上限并清除旧预�
   expect(changes).toBe(1);
 });
 
-test('点击下单时重新检查，变化后的超限状态不会进入签名准备', async ({ page }) => {
+test('页面预检不代替发送前校验，超限结果由服务端返回', async ({ page }) => {
   const settings = { leverage: 3, mode: 'cross' };
   let prepares = 0;
   await page.route('**/api/v1/hyperliquid/pairs/nbis-crwv/adjustments/managed-execute', (route) => {
     prepares += 1;
-    return route.abort();
+    const body = route.request().postDataJSON();
+    return json(route, {
+      schema_version: 1, status: 'incomplete', managed_status: 'failed', request_id: body.request_id,
+      wallet_version: 1, target_notional: body.target_notional, diagnostics: ['下单前检查未通过：xyz:NBIS 当前 4x'],
+      legs: ['xyz:NBIS', 'xyz:CRWV'].map((coin, index) => ({
+        coin, position_side: index ? 'short' : 'long', current_notional: '1000', estimated_target_notional: '2000',
+        action: index ? 'sell' : 'buy', reduce_only: false, order_qty: '1', mid_px: '100',
+        protect_px: index ? '99.95' : '100.05', status: 'not_sent',
+      })),
+    });
   });
   const dialog = await setup(page, settings);
   const execute = dialog.getByRole('button', { name: '使用托管钱包下单', exact: true });
   await expect(execute).toBeEnabled();
   settings.leverage = 4;
   await execute.click();
-  await expect(dialog.getByRole('alert').filter({ hasText: '下单前检查未通过' })).toBeVisible();
-  await expect(execute).toBeDisabled();
-  expect(prepares).toBe(0);
+  await expect(dialog.getByText('下单前检查未通过：xyz:NBIS 当前 4x', { exact: true })).toBeVisible();
+  expect(prepares).toBe(1);
 });
 
-test('检查失败禁止增仓，但纯减仓预览仍可执行；仅逐仓市场允许例外', async ({ page }) => {
+test('检查失败不阻塞下单或纯减仓；仅逐仓市场允许例外', async ({ page }) => {
   const settings = { leverage: 3, mode: 'isolated', onlyIsolated: true };
   const dialog = await setup(page, settings);
   const execute = dialog.getByRole('button', { name: '使用托管钱包下单', exact: true });
   await expect(execute).toBeEnabled();
   settings.failed = true;
   await dialog.getByRole('button', { name: '重新检查', exact: true }).click();
-  await expect(dialog.getByRole('alert').filter({ hasText: '检查失败' })).toBeVisible();
-  await expect(execute).toBeDisabled();
+  await expect(dialog.getByRole('alert').filter({ hasText: '检查暂时不可用' })).toBeVisible();
+  await expect(dialog.getByRole('alert').filter({ hasText: 'fixture unavailable' })).toBeVisible();
+  await expect(execute).toBeEnabled();
   await dialog.getByLabel('基准目标名义').fill('0');
   await dialog.getByRole('button', { name: '预览调仓差额' }).click();
   await dialog.getByLabel('确认基准目标金额', { exact: true }).fill('0');

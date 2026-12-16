@@ -32,10 +32,10 @@ def payload(revision):
     }
 
 
-def mock_process(monkeypatch, response, code=0):
+def mock_process(monkeypatch, response, code=0, stderr=""):
     calls = []
     monkeypatch.setattr(preflight.subprocess, "Popen", lambda argv, **_kw: calls.append(argv) or SimpleNamespace(returncode=code))
-    monkeypatch.setattr(preflight, "communicate_bounded", lambda *_args: (json.dumps(response), ""))
+    monkeypatch.setattr(preflight, "communicate_bounded", lambda *_args: (json.dumps(response), stderr))
     return calls
 
 
@@ -101,11 +101,11 @@ def test_spot_perp_preflight_validates_distinct_leg_contracts(configured):
         preflight._validate(response, descriptor, ADDRESS_LOWER, configured)
 
 
-def test_collection_failure_cannot_reuse_success(configured, monkeypatch):
+def test_collection_failure_cannot_reuse_success_and_returns_reason(configured, monkeypatch):
     mock_process(monkeypatch, payload(configured))
     assert collect(configured)["ready_for_increase"]
-    mock_process(monkeypatch, {}, code=1)
-    with pytest.raises(AdjustmentError, match="禁止增仓"):
+    mock_process(monkeypatch, {}, code=1, stderr="失败: HTTP 429 Too Many Requests")
+    with pytest.raises(AdjustmentError, match="HTTP 429 Too Many Requests"):
         collect(configured)
 
 

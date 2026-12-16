@@ -244,7 +244,7 @@ pub async fn guard_increase(
             .flat_map(|leg| leg.diagnostics.iter().cloned())
             .collect();
         return Err(AdjustError::Refused(format!(
-            "下单前检查未通过：{}；只减仓和平仓仍可操作",
+            "增仓检查未通过：{}；本次未发送订单",
             errors.join("；")
         )));
     }

@@ -916,7 +916,6 @@ pub async fn run_adjust(
     if !execute {
         return Ok(report);
     }
-    crate::preflight::guard_increase(adapter, request, &report.legs).await?;
     let signer = signer.expect("checked above");
     store.archive()?;
     store.save(&report)?;
@@ -1436,14 +1435,6 @@ pub async fn submit_browser_adjustment(
             .filter(|index| !report.legs[*index].reduce_only),
     );
     for index in execution_order {
-        if !report.legs[index].reduces_exposure()
-            && let Err(error) =
-                crate::preflight::guard_increase(adapter, request, &report.legs).await
-        {
-            finish_known(&mut report, error.to_string());
-            save_after_write(&store, &report)?;
-            return Ok(report);
-        }
         if let Err(error) = ensure_config_unchanged(request) {
             finish_known(&mut report, error.to_string());
             save_after_write(&store, &report)?;
@@ -1974,10 +1965,15 @@ mod tests {
                 then.status(500);
             });
             let adapter = Adapter::with_base_url(&server.base_url());
+            let report = run_adjust(&adapter, Some(&signer()), &fixture.request(), true)
+                .await
+                .unwrap();
+            assert_eq!(report.status, AdjustmentStatus::Incomplete);
             assert!(
-                run_adjust(&adapter, Some(&signer()), &fixture.request(), true)
-                    .await
-                    .is_err()
+                report
+                    .legs
+                    .iter()
+                    .all(|leg| leg.status == AdjustmentLegStatus::NotSent)
             );
             assert!(
                 prepare_browser_adjustment(&adapter, &fixture.request(), signer().address())
@@ -2185,15 +2181,27 @@ mod tests {
             when.method(httpmock::Method::POST).path("/exchange");
             then.status(500);
         });
-        let error = run_adjust(
+        let report = run_adjust(
             &Adapter::with_base_url(&server.base_url()),
             Some(&signer()),
             &fixture.request(),
             true,
         )
         .await
-        .unwrap_err();
-        assert!(error.to_string().contains("现货 USDC 可用余额"));
+        .unwrap();
+        assert_eq!(report.status, AdjustmentStatus::Incomplete);
+        assert!(
+            report
+                .legs
+                .iter()
+                .all(|leg| leg.status == AdjustmentLegStatus::NotSent)
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|item| item.contains("现货 USDC 可用余额"))
+        );
         assert_eq!(exchange.calls(), 0);
     }
 
