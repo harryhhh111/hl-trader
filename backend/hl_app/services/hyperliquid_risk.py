@@ -297,7 +297,7 @@ def evaluate_snapshot(snapshot: dict, rule: dict, now: datetime | None = None) -
 
 
 def _fresh_snapshot(pair_id: str, account: str) -> dict:
-    return pairs_service.get_pair_dashboard_for_account(pair_id, account)
+    return pairs_service.get_pair_dashboard_for_account(pair_id, account, "risk")
 
 
 def _apply_evaluation(url: str, rule: dict, evaluation: dict) -> str:

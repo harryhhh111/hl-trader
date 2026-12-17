@@ -28,6 +28,13 @@ def test_sync_fixture_preserves_chinese_null_time_and_multiple_relations() -> No
     assert response.items[-1].title_zh == "共享测试资讯"
 
 
+def test_source_allowed_domain_is_optional() -> None:
+    value = json.loads(fixture_bytes())
+    value["sources"][0].pop("allowed_domain")
+    response = news_sync.parse_response(json.dumps(value).encode())
+    assert response.sources[0].allowed_domain is None
+
+
 def test_unknown_dto_field_and_invalid_json_are_rejected() -> None:
     value = json.loads(fixture_bytes())
     value["unexpected"] = True

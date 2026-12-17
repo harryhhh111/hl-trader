@@ -75,6 +75,17 @@ def test_bootstrap_apply_activate_replay_and_existing_news_page(ready) -> None:
     assert registered_sources(ready.runtime_url) == []
 
 
+def test_missing_allowed_domain_is_derived_from_entry_url(ready) -> None:
+    value = json.loads(FIXTURE.read_text())
+    value["sources"][0].pop("allowed_domain")
+    payload = news_sync.parse_response(json.dumps(value).encode())
+    store.apply_page(ready.runtime_url, payload, "stock-data-fixture", bootstrap=True)
+    with psycopg2.connect(ready.runtime_url) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT allowed_domain, entry_url FROM watchlist_announcement_source")
+            assert cursor.fetchone() == ("example.com", "https://example.com/feed")
+
+
 def test_bootstrap_can_resume_from_committed_page(ready) -> None:
     first_value = json.loads(FIXTURE.read_text())
     first_value["items"] = first_value["items"][:1]

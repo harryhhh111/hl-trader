@@ -323,6 +323,28 @@ def test_pair_dashboard_happy_path_and_cache(client, monkeypatch, runner):
     assert len(calls) == 1  # 缓存命中，不再起子进程
 
 
+@pytest.mark.parametrize('block_set', ['risk', 'positions'])
+def test_monitoring_snapshot_uses_lightweight_cli_and_accepts_positions_only(
+    client, runner, block_set,
+):
+    write_config(client)
+    revision, _ = pairs.load_pairs()
+    nbis = descriptor_of(client, 'nbis-crwv')
+
+    def collect(_argv):
+        snapshot = v2_snapshot(nbis, revision)
+        snapshot['blocks'] = {'positions': snapshot['blocks']['positions']}
+        return snapshot
+
+    calls = runner(collect)
+    result = pairs.get_pair_dashboard_for_account('nbis-crwv', ADDRESS_LOWER, block_set)
+    assert calls == [[
+        '--pair', 'nbis-crwv', '--address', ADDRESS_LOWER, '--blocks', block_set,
+    ]]
+    assert result['blocks']['positions']['status'] == 'ok'
+    assert result['blocks']['account']['status'] == 'unavailable'
+
+
 def test_mixed_pair_snapshot_preserves_spot_fields_and_checks_leg_identity(client, runner):
     write_config(client, mixed_config())
     revision, _ = pairs.load_pairs()

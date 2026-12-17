@@ -37,7 +37,7 @@ class NewsSourceEvent(BaseModel):
     platform: str | None
     issuer_identifier: str
     entry_url: str = Field(min_length=1)
-    allowed_domain: str = Field(min_length=1)
+    allowed_domain: str | None = Field(default=None, min_length=1)
     source_timezone: str | None
     parser_version: StrictInt = Field(ge=1)
     interval_minutes: StrictInt | None = Field(default=None, gt=0)

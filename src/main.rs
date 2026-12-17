@@ -378,10 +378,19 @@ enum Commands {
         /// 只输出平台公告块（复用 v1 结构化采集）；与 --pair 二选一。
         #[arg(long, conflicts_with = "pair")]
         announcements: bool,
+        /// 监控专用轻量块：risk 不读挂单，positions 包含挂单。
+        #[arg(long, value_enum, requires = "pair", conflicts_with = "announcements")]
+        blocks: Option<DashboardBlocksArg>,
         /// 必须显式给出：输出单行 JSON（stdout 唯一内容）。
         #[arg(long, required = true)]
         json: bool,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DashboardBlocksArg {
+    Risk,
+    Positions,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -659,8 +668,9 @@ async fn main() -> ExitCode {
             pair,
             address,
             announcements,
+            blocks,
             json: _,
-        } => cmd_dashboard_v2(&config_path, pair, address, announcements).await,
+        } => cmd_dashboard_v2(&config_path, pair, address, announcements, blocks).await,
         Commands::Margin {
             coin,
             leverage,
@@ -1051,6 +1061,7 @@ async fn cmd_dashboard_v2(
     pair_id: Option<String>,
     address: Option<String>,
     announcements: bool,
+    blocks: Option<DashboardBlocksArg>,
 ) -> ExitCode {
     if announcements {
         let snapshot = dashboard::snapshot::collect_announcements().await;
@@ -1091,7 +1102,19 @@ async fn cmd_dashboard_v2(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let snapshot = dashboard::snapshot::collect_pair(&client, &pair, &cfg.revision, now_ms).await;
+    let output = match blocks {
+        Some(DashboardBlocksArg::Risk) => {
+            dashboard::snapshot::monitoring_pair_json(&client, &pair, &cfg.revision, now_ms, false)
+                .await
+        }
+        Some(DashboardBlocksArg::Positions) => {
+            dashboard::snapshot::monitoring_pair_json(&client, &pair, &cfg.revision, now_ms, true)
+                .await
+        }
+        None => dashboard::snapshot::pair_snapshot_json(
+            &dashboard::snapshot::collect_pair(&client, &pair, &cfg.revision, now_ms).await,
+        ),
+    };
 
     // 采集结束重读配置：文件在中途被替换必须明确报错重试（旧快照不进新配置缓存）。
     match dashboard::config::revision_at(config_path) {
@@ -1106,7 +1129,7 @@ async fn cmd_dashboard_v2(
         }
     }
 
-    match dashboard::snapshot::pair_snapshot_json(&snapshot) {
+    match output {
         Ok(line) => {
             println!("{line}");
             ExitCode::from(EXIT_OK)

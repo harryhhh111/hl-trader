@@ -1,6 +1,6 @@
 # 项目功能与验收状态
 
-核对日期：2026-12-15。本页区分当前代码、回归和实际部署证据；真实订单仍需独立验收。早期源码归档、运行模块对照与验证结果见[交付基线](deployment/RELEASE_BASELINE_2026_11_20.md)，后续变更以各自部署记录和本页核对日期为准。
+核对日期：2026-12-17。本页区分当前代码、回归和实际部署证据；真实订单仍需独立验收。早期源码归档、运行模块对照与验证结果见[交付基线](deployment/RELEASE_BASELINE_2026_11_20.md)，后续变更以各自部署记录和本页核对日期为准。
 
 ## 已实现的能力
 
@@ -18,14 +18,14 @@
 | 更新日志 | `/changelog` 展示人工维护的发布说明；页面条目不是完整 Git 提交清单。2026-11-26 已补齐 11 月 14–26 日的已上线功能条目并部署；总览与风险看板简化条目已于 2026-11-30 随两层页面上线；12 月 1 日调仓比例可选条目已部署；12 月 7 日 Spot–Perp 条目已随四 Pair 配置部署 | `cb3cc0e` 及后续页面更新 |
 | 开发验证环境 | 提供 `make test-fast/test-db/test-e2e/test-gateway/verify`；E2E 固定 UTF-8、当前源码和非 root 镜像，Rust 工具链与 Docker Cargo 使用持久缓存 | [运行手册](deployment/INDEPENDENT_APP.md#4-标准验证) |
 | Gateway 动态解析 Web 地址 | nginx 通过 Docker DNS 在请求时解析 Web，缓存 5 秒；Web 重建换 IP 后不再依赖人工 reload。2026-11-25 已部署；隔离测试验证 gateway 不 reload 自动跟随 Web 新地址 | `deploy/docker/nginx.conf`、`make test-gateway`；`.runtime/deployments/manual-recovery-20261125T162003Z.deployed.json` |
-| 未知调仓恢复 | 当前源码统一使用 `POST .../managed-executions/{request_id}/reconcile`，内部处理未发送、拒单、普通超时和已有成交，同步数据库与执行器回执；页面自动核对并直接生成新预览，失败时允许重试，原请求绝不重放。2026-12-15 已部署数据库／回执双重结案、历史不一致自愈、通用 cloid 核对及单接口自动恢复，旧恢复 API 已移除；同日部署预览具体错误透传，以及纯只读预览遇到瞬时 5xx 时自动重试一次，超时、4xx、签名准备和真实执行不自动重试。当前前端资源为 `/assets/index-Bdhuhx7D.js`，健康检查与资源访问通过，未发送真实订单 | `backend/hl_app/services/hyperliquid_managed_adjustments.py`；`.runtime/deployments/simplified-recovery-20261215T161659Z.deployed.json`、`.runtime/deployments/preview-retry-20261215T195149Z.deployed.json` |
+| 未知调仓恢复 | 当前源码统一使用 `POST .../managed-executions/{request_id}/reconcile`，内部处理未发送、拒单、普通超时和已有成交，同步数据库与执行器回执；页面自动核对并直接生成新预览，失败时允许重试，原请求绝不重放。2026-12-15 已部署数据库／回执双重结案、历史不一致自愈、通用 cloid 核对及单接口自动恢复，旧恢复 API 已移除；同日部署预览具体错误透传，以及纯只读预览遇到瞬时 5xx 时自动重试一次，429、超时、其他 4xx、签名准备和真实执行不自动重试。当前前端资源为 `/assets/index-Bdhuhx7D.js`，健康检查与资源访问通过，未发送真实订单 | `backend/hl_app/services/hyperliquid_managed_adjustments.py`；`.runtime/deployments/simplified-recovery-20261215T161659Z.deployed.json`、`.runtime/deployments/preview-retry-20261215T195149Z.deployed.json` |
 | 小额调仓差额处理 | 某腿保护价名义不足 10 USD 时跳过并提示，不再阻止另一腿符合条件的订单 | `9e3ad44` |
-| Pair 止盈止损 | 两腿当前未实现盈亏合计、USD 阈值、只读 worker、页面触发提醒和人工确认平仓；规则与事件按用户、pair 和账户关联 | `87ffcd8`；[风险监控说明](HYPERLIQUID_PAIR_RISK_AUTOMATION.md) |
+| Pair 止盈止损 | 两腿当前未实现盈亏合计、USD 阈值、只读 worker、页面触发提醒和人工确认平仓；规则与事件按用户、pair 和账户关联。2026-12-17 已部署普通永续轻量监控：风控每轮只读仓位与市场，再平衡增加挂单，避免重复拉取资金费和日 K；Spot–Perp 保持完整快照。线上两条启用规则均刷新成功且无错误，risk 不查挂单、positions 正常查挂单 | `87ffcd8`；[风险监控说明](HYPERLIQUID_PAIR_RISK_AUTOMATION.md)；`.runtime/deployments/lightweight-monitoring-20261217T160700Z-96340d6b.deployed.json` |
 | 杠杆与增仓前检查 | 显示并手动调整逐合约 Cross / isolated 和 1–3x；增仓在签名、提交及托管同批发送前重读设置，纯减仓和平仓不被该检查阻塞 | `5b9dbcc`、`950e9a4`；[保证金模式说明](HYPERLIQUID_MARGIN_MODES.md) |
 | 逐仓保证金补足 | isolated 仓位低于名义价值 80% 时显示比例和所需金额，由用户通过托管或浏览器 API Wallet 人工确认；签名前后及执行后核对实际仓位和保证金 | `19e9ce6`；运行中 Web/worker 的保证金模块与当前源码哈希一致，真实操作尚未验收；[保证金模式说明](HYPERLIQUID_MARGIN_MODES.md) |
 | 阈值再平衡（人工版） | 固定目标、连续两次偏离确认、候选腿只读预览、冷却和人工执行回写；未超阈值腿不动，风险退出优先。已部署，真实订单仍需验收 | `8f89e69`；[阈值再平衡合同](HYPERLIQUID_THRESHOLD_REBALANCING.md)；migration `012` |
 | 关注管理与行情更新 | 支持新增、重复校验、停用、恢复和账号级关注隔离；证券、行情与公告共享。新增/恢复由 worker 优先回补，页面展示待采集、更新中、成功、失败及安全错误摘要。已部署；2026-11-18 独立启用行情，CRWV/NBIS 首轮真实回补成功，最新日线为 11 月 17 日，周期为一小时；公告和 stock_data 同步仍关闭 | migration `014`；[行情启用记录](deployment/WATCHLIST_QUOTES_2026_11_18.md) |
-| stock_data 资讯同步消费端 | 严格 DTO、来源映射、事件收据、页事务、bootstrap/status/activate 与 worker 已实现；同步来源不进入本地直接采集。2026-11-13 已部署 migration `013` 和消费端，后续运行模块核对一致；同步仍关闭，生产 bootstrap、激活和真实联调尚未验收 | `bed940f`；[同步合同](STOCK_DATA_NEWS_SYNC_CONTRACT.md)、[交付基线](deployment/RELEASE_BASELINE_2026_11_20.md) |
+| stock_data 资讯同步消费端 | 严格 DTO、来源映射、事件收据、页事务、bootstrap/status/activate 与 worker 已实现；同步来源不进入本地直接采集。2026-12-17 已部署可选 `allowed_domain`：省略时消费端从 `entry_url` 派生 hostname，显式提供时仍校验一致性。2026-11-13 已部署 migration `013` 和消费端，后续运行模块核对一致；同步仍关闭，生产 bootstrap、激活和真实联调尚未验收 | `bed940f`；[同步合同](STOCK_DATA_NEWS_SYNC_CONTRACT.md)、[交付基线](deployment/RELEASE_BASELINE_2026_11_20.md)；`.runtime/deployments/lightweight-monitoring-20261217T160700Z-96340d6b.deployed.json` |
 | 公司研究 HTML 阅读、结构化专题与同步 skill | 已部署公司单入口、隔离阅读与独立 HTML 模块导航。2026-11-30 已按[方案第 0 节](COMPANY_RESEARCH_HTML_PLAN.md#0-ai-泡沫两层信息架构2026-11-27-修订)上线 `/ai-bubble` 总览与 `/ai-bubble/modules/softbank-group` 完整风险看板两层结构：Schema 2 提供核心判断、关键观察、风险链、模块摘要、来源与局限，删除专题预览、阅读器专题模式和 AI 泡沫旧路径兼容。线上快照 `se3f2fa86af6a9b3266b10aaf3542e680` 为 8 家公司、30 篇公司报告、1 个专题；主题 API、公司报告、旧专题详情 404 和匿名 401 均已复验。2026-11-30 已同步 QXO 投资决策与估值更新，来源 `7633ee1` 已与远端一致；本轮只更新研究快照，未重启服务 | [研究发布与同步流程](deployment/RESEARCH_RELEASE_WORKFLOW.md)；`.runtime/deployments/research-20261130T031530Z-a0e0a81288e6-07257fe7.deployed.json`、`research-local-20261130T031629Z-7d5f18a0.json` |
 
 当前有序数据库迁移为 `001`–`014`。新增代码或迁移文件不代表运行环境已经应用；执行迁移、重建容器和变更真实交易配置仍需明确授权。
@@ -36,7 +36,7 @@
 
 - **组合策略分账与统一净额执行**：第一阶段共享市场保护和第二阶段基金敞口总览均已部署；策略成本与成交归属、跨 Pair 组合调仓和共享市场风险退出尚未实现。
 - **全自动止盈止损**：当前 worker 只读监控，不签名、不下单。触发后由用户重新预览并人工确认；盈亏不含历史已实现盈亏、资金费和手续费。
-- **stock_data 真实联调与启用**：消费端代码和离线 fixture 已实现，但源侧发布、`allowed_domain`、HTTPS、专用 token、生产 bootstrap 和激活仍未验收。该链路不依赖历史 full 包或 full lineage。
+- **stock_data 真实联调与启用**：消费端代码和离线 fixture 已实现，但源侧发布、HTTPS、专用 token、生产 bootstrap 和激活仍未验收；`allowed_domain` 不再是联调前置。该链路不依赖历史 full 包或 full lineage。
 - **真实交易与公网浏览器验收**：人工调仓、风险平仓、阈值再平衡、杠杆和保证金操作仍需各自的真实订单或操作证据；研究内容同步已核验挂载文件与内网 gateway，尚未另行完成公网登录后浏览器验收。
 
 ## 验证与部署证据的适用范围

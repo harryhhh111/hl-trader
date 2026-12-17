@@ -36,12 +36,12 @@ const EPOCH_RFC3339: &str = "1970-01-01T00:00:00Z";
 // ---------- DTO ----------
 
 #[derive(Debug, Serialize)]
-pub struct PairSnapshot {
+pub struct PairSnapshot<B = Blocks> {
     pub schema_version: u32,
     pub config_revision: String,
     pub queried_at: String,
     pub pair: PairDescriptor,
-    pub blocks: Blocks,
+    pub blocks: B,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,6 +52,11 @@ pub struct Blocks {
     pub ratio: RatioBlock,
     /// 仅 unlocks_enabled=false 时为 null；其余情况块必须存在。
     pub unlocks: Option<UnlocksBlock>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MonitoringBlocks {
+    pub positions: PositionsBlock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -522,7 +527,9 @@ async fn paginate_funding(
 
 // ---------- 采集 ----------
 
-pub fn pair_snapshot_json(snapshot: &PairSnapshot) -> Result<String, serde_json::Error> {
+pub fn pair_snapshot_json<B: Serialize>(
+    snapshot: &PairSnapshot<B>,
+) -> Result<String, serde_json::Error> {
     serde_json::to_string(snapshot)
 }
 
@@ -536,6 +543,75 @@ pub async fn collect_announcements() -> AnnouncementsSnapshot {
         schema_version: SCHEMA_VERSION_V2,
         queried_at: now_rfc3339(),
         block: crate::snapshot::collect_announcements("https://t.me/s").await,
+    }
+}
+
+pub async fn monitoring_pair_json(
+    client: &InfoClient,
+    pair: &DashboardPair,
+    config_revision: &str,
+    now_ms: u64,
+    include_open_orders: bool,
+) -> Result<String, serde_json::Error> {
+    if pair.descriptor.has_spot() {
+        return pair_snapshot_json(&collect_pair(client, pair, config_revision, now_ms).await);
+    }
+    pair_snapshot_json(
+        &collect_perp_monitoring(client, pair, config_revision, now_ms, include_open_orders).await,
+    )
+}
+
+async fn collect_perp_monitoring(
+    client: &InfoClient,
+    pair: &DashboardPair,
+    config_revision: &str,
+    now_ms: u64,
+    include_open_orders: bool,
+) -> PairSnapshot<MonitoringBlocks> {
+    let descriptor = &pair.descriptor;
+    let dex = if descriptor.dex.is_empty() {
+        None
+    } else {
+        Some(descriptor.dex.as_str())
+    };
+    let account = descriptor
+        .account_address
+        .as_deref()
+        .and_then(|value| value.parse::<Address>().ok());
+    let (balances, orders, market) = tokio::join!(
+        async {
+            match account {
+                Some(user) => {
+                    timed(client.clearinghouse_state(user, dex), |error: &String| {
+                        error.clone()
+                    })
+                    .await
+                }
+                None => Timed::not_attempted(),
+            }
+        },
+        async {
+            match (account, include_open_orders) {
+                (Some(user), true) => {
+                    timed(client.open_orders(user, dex), |error: &String| {
+                        error.clone()
+                    })
+                    .await
+                }
+                _ => Timed::not_attempted(),
+            }
+        },
+        timed(client.meta_and_asset_ctxs(dex), |error: &String| error
+            .clone()),
+    );
+    PairSnapshot {
+        schema_version: SCHEMA_VERSION_V2,
+        config_revision: config_revision.to_string(),
+        queried_at: rfc3339_of(now_ms),
+        pair: descriptor.clone(),
+        blocks: MonitoringBlocks {
+            positions: build_positions_block(descriptor, &balances, &orders, &market),
+        },
     }
 }
 
@@ -1310,7 +1386,7 @@ fn build_positions_block(
 ) -> PositionsBlock {
     let mut diagnostics = Vec::new();
     let positions_ok = balances.value.is_some();
-    let orders_ok = orders.value.is_some();
+    let orders_ok = orders.at.is_none() || orders.value.is_some();
     let market_ok = market.value.is_some();
     let ctx = market.value.as_ref().map(|v| {
         [
@@ -2152,6 +2228,57 @@ mod tests {
 
     fn to_json(snapshot: &PairSnapshot) -> Value {
         serde_json::from_str(&pair_snapshot_json(snapshot).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn risk_monitoring_skips_open_orders_and_history() {
+        let server = MockServer::start_async().await;
+        mock_essentials(&server, META_XYZ, ACCOUNT_TWO_LEGS);
+        let orders = server.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/info")
+                .body_includes("frontendOpenOrders");
+            then.status(500).body("unexpected open orders query");
+        });
+        let p = pair(["xyz:NBIS", "xyz:CRWV"], "xyz", Some(USER));
+        let line = monitoring_pair_json(
+            &InfoClient::with_base_url(&server.base_url(), Network::Mainnet),
+            &p,
+            "rev-test",
+            realtime_ms(),
+            false,
+        )
+        .await
+        .unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["blocks"].as_object().unwrap().len(), 1);
+        assert_eq!(value["blocks"]["positions"]["status"], "ok");
+        assert_eq!(value["blocks"]["positions"]["open_orders"], Value::Null);
+        assert_eq!(
+            value["blocks"]["positions"]["source_queries"]["orders"]["queried_at"],
+            Value::Null
+        );
+        assert_eq!(orders.calls_async().await, 0);
+    }
+
+    #[tokio::test]
+    async fn positions_monitoring_still_requires_open_orders() {
+        let server = MockServer::start_async().await;
+        mock_essentials(&server, META_XYZ, ACCOUNT_TWO_LEGS);
+        let p = pair(["xyz:NBIS", "xyz:CRWV"], "xyz", Some(USER));
+        let line = monitoring_pair_json(
+            &InfoClient::with_base_url(&server.base_url(), Network::Mainnet),
+            &p,
+            "rev-test",
+            realtime_ms(),
+            true,
+        )
+        .await
+        .unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["blocks"].as_object().unwrap().len(), 1);
+        assert_eq!(value["blocks"]["positions"]["status"], "ok");
+        assert_eq!(value["blocks"]["positions"]["open_orders"], 2);
     }
 
     #[tokio::test]

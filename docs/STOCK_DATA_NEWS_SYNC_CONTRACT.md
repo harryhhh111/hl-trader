@@ -12,7 +12,7 @@
 
 - `hl-trader`：`9269285cafab5fd0c55324b606b598ab9919a948`。
 - `stock_data` 本地 HEAD：`451f5eb`，已包含同步 API；其 `origin/main` 仍为 `38dfeb45f624ba5275522741d5c2601c2e4fcf9d`，因此该接口尚未由远端发布。
-- 合同编写时源侧 `NewsSource` 尚无本文要求的 `allowed_domain`；联调前须由源侧 agent 核对 DTO、payload、fixture 和回归是否已补齐。
+- `NewsSource.allowed_domain` 是可选兼容字段；消费端从 `entry_url` 派生并保存主机名，源侧无需为联调补传该字段。
 
 源侧实际实现位置：
 
@@ -85,7 +85,7 @@ Accept: application/json
 
 ## 4. 响应 DTO
 
-所有响应及事件字段按当前 Pydantic `extra="forbid"` 合同严格校验。`schema_version` 必须恰好为整数 `1`；未知事件类型、缺字段或额外字段均使本页失败。时间字符串必须带时区，消费端解析后统一 UTC；`null` 不得补成当前时间、0 或空数组。
+所有响应及事件字段按当前 Pydantic `extra="forbid"` 合同严格校验。`schema_version` 必须恰好为整数 `1`；未知事件类型、缺少必填字段或额外字段均使本页失败，`NewsSource.allowed_domain` 是唯一可缺省的兼容字段。时间字符串必须带时区，消费端解析后统一 UTC；`null` 不得补成当前时间、0 或空数组。
 
 顶层字段：
 
@@ -105,7 +105,7 @@ Accept: application/json
 | --- | --- |
 | 事件身份 | `sync_seq: int`、`event_kind: "source"` |
 | 来源自然键 | `source_id: int`、`market: str`、`source_kind: str`、`platform: str|null`、`issuer_identifier: str`、`entry_url: str` |
-| 来源配置 | `allowed_domain: str`、`source_timezone: str|null`、`parser_version: int`、`interval_minutes: int|null`、`enabled: bool`、`source_status: str`、`status_reason: str|null` |
+| 来源配置 | `allowed_domain: str|null`（可省略）、`source_timezone: str|null`、`parser_version: int`、`interval_minutes: int|null`、`enabled: bool`、`source_status: str`、`status_reason: str|null` |
 | 检查状态 | `effective_interval_minutes: int|null`、`last_attempt_at: str|null`、`last_attempt_status: str|null`、`last_success_at: str|null`、`next_due_at: str|null`、`checked_through: str|null`、`last_error_class: str|null` |
 | gap 汇总 | `open_gaps: int`、`earliest_gap_start: str|null` |
 
@@ -181,11 +181,11 @@ Accept: application/json
 
 以来源自然键 `(market, source_kind, issuer_identifier, entry_url)` 查找目标 `watchlist_announcement_source`，再持久化 `(source_instance, upstream_source_id) → local_source_id` 映射。映射后校验两边自然键仍一致。
 
-`NewsSource` 必须显式携带 `allowed_domain`，且其值必须与 `entry_url` 的 HTTPS 主机一致；源侧需同步补充该 DTO 字段和 fixture。目标按以下规则处理：
+`NewsSource` 可以省略 `allowed_domain`。目标要求 `entry_url` 是不带凭据的有效 HTTPS URL，并从其 hostname 派生数据库所需的域名；若上游仍显式携带该字段，则其值必须与 hostname 一致。同步链路不会请求 `entry_url`，此字段不参与出站访问控制。目标按以下规则处理：
 
 - 在上游同步模式下，未知来源可随 `source` 事件自动注册并建立映射，bootstrap 完成后出现的新来源也使用同一规则，不需要人工补登记。
 - 自动注册固定 `ingest_mode=stock_data`；不得因此加入本机直接 SEC/IR/媒体采集队列，也不得把上游 blocked/pending 自动改成可直接采集。
-- 自然键变化、域名不一致或映射冲突必须停止本页并报警；不得用空字符串伪造 `allowed_domain`。
+- 自然键变化、显式域名不一致或映射冲突必须停止本页并报警；缺失字段时写入派生 hostname，不用空字符串伪造。
 - 上游同步来源不需要本机直接采集所用的 `query_config`；不得为了兼容直接采集而伪造查询配置。
 
 目标 migration 必须为来源增加 `ingest_mode`，以 CHECK 限定 `direct|stock_data`，既有来源默认 `direct`，同步自动注册固定 `stock_data`。本地直接采集的 `registered_sources` 必须显式只选择 `direct`，即使以后关闭上游同步也不能把这些来源转成直接采集。
@@ -265,7 +265,7 @@ HL_APP_NEWS_SYNC_INTERVAL_SECONDS=60
 
 ### stock_data agent
 
-- 审核、验证并推送同步接口实现，补充 `allowed_domain` 的 DTO、payload 和 fixture；保持路由只读、认证 fail closed、事件与业务同事务。
+- 审核、验证并推送同步接口实现，保持路由只读、认证 fail closed、事件与业务同事务；`allowed_domain` 可继续原样传输，也可省略。
 - 对既有库使用专用增量 DDL；源侧事件 bootstrap 默认 dry-run，`--apply` 属于另行授权的真实数据操作。
 - 保证所有支持的公告/revision/relation/LLM/source 业务写入口都产生事件；直接 SQL 绕过不在接口保证范围内。
 - 保持脱敏 fixture 与 Pydantic DTO 同步，新增字段须先升版或明确兼容规则。
@@ -293,7 +293,7 @@ python -m pytest \
 
 目标实现至少增加以下测试：
 
-- 真实读取共享 fixture；中文、null 时间、多公司关联、blocked 来源均保持原义。
+- 真实读取共享 fixture；中文、null 时间、多公司关联、blocked 来源均保持原义；省略 `allowed_domain` 时可同步并按 `entry_url` 派生 hostname。
 - 无 token/错误 token、400/401/422/429/500/503、超时、非法 JSON、未知字段、超限响应均不推进 cursor。
 - 两页固定 upper 期间上游新增事件不混入；空页保存 cursor；下一轮能读到新事件。
 - 页内第 N 条失败时整页回滚；重试幂等；同 sync_seq 不同 payload 拒绝。

@@ -136,6 +136,13 @@ def test_http_risk_rule_contract(configured, monkeypatch) -> None:
     assert client.put("/api/v1/hyperliquid/pairs/nbis-crwv/risk", json={**body, "unexpected": 1}).status_code == 422
 
 
+def test_fresh_snapshot_requests_only_risk_blocks(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(pairs, "get_pair_dashboard_for_account", lambda *args: calls.append(args) or {})
+    risk._fresh_snapshot("nbis-crwv", ADDRESS_LOWER)
+    assert calls == [("nbis-crwv", ADDRESS_LOWER, "risk")]
+
+
 def test_pair_risk_worker_is_independent_of_stock_collectors(monkeypatch) -> None:
     monkeypatch.setenv("HL_APP_COLLECTORS_ENABLED", "false")
     monkeypatch.setenv("HL_APP_RISK_MONITOR_ENABLED", "true")

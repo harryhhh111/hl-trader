@@ -70,7 +70,7 @@ disabled / monitoring / triggered / executing / completed / incomplete / unknown
 2. **提醒与人工确认（已实现）**：达到条件后告警，由用户在页面核对最新盘口并一键确认关闭两腿。托管、浏览器本地和扩展钱包均沿用现有调仓执行链路，结果回写规则状态和事件记录。
 3. **全自动执行（未实现）**：未来仅为显式启用的 pair + 账户开放，接入自动执行 worker、执行锁、幂等恢复、告警和完整回执。
 
-当前规则、状态和事件存于 migration `010_pair_risk_controls.sql`，按登录用户、pair 和账户隔离。worker 通过 `--kind pair_risk` 或常驻 scheduler 运行；`HL_APP_RISK_MONITOR_ENABLED` 是任务开关，默认间隔 30 秒，快照超过 30 秒不使用，页面最后尝试超过 60 秒会显示监控不可用。该开关与股票采集开关独立，规则默认关闭，至少配置一个正数止盈或止损金额才能启用。
+当前规则、状态和事件存于 migration `010_pair_risk_controls.sql`，按登录用户、pair 和账户隔离。worker 通过 `--kind pair_risk` 或常驻 scheduler 运行；`HL_APP_RISK_MONITOR_ENABLED` 是任务开关，默认间隔 30 秒，快照超过 30 秒不使用，页面最后尝试超过 60 秒会显示监控不可用。普通永续风控使用 `--blocks risk`，每轮只并发读取 `clearinghouseState` 与 `metaAndAssetCtxs`，不读账户模式、挂单、资金费历史或日 K；再平衡使用 `--blocks positions`，额外读取挂单。Spot–Perp 监控仍读取完整快照。该开关与股票采集开关独立，规则默认关闭，至少配置一个正数止盈或止损金额才能启用。
 
 每一阶段先使用 fixture、mock、临时数据库和离线状态机测试。真实主网自动下单、启用常驻自动执行 worker 和部署重启均需用户另行明确授权；当前常驻 worker 仅做只读监控。
 

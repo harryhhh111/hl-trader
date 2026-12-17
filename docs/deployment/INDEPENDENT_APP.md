@@ -118,7 +118,7 @@ docker compose --env-file .runtime/docker.env -f compose.yaml -f compose.managed
 
 资讯同步消费端提供 `python -m hl_app.news_sync bootstrap|status|activate`：bootstrap 要求 maintenance 和空同步范围，activate 独立核对完成状态与业务 hash。普通增量由 `HL_APP_NEWS_SYNC_ENABLED=true` 显式启用，仍受 `HL_APP_COLLECTORS_ENABLED` 总开关约束，且要求关闭本地资讯增强。上游 origin 必须为 HTTPS，专用 token 只注入 worker；同步来源不会进入本地直接采集队列。
 
-Docker worker 默认 `HL_APP_RISK_MONITOR_ENABLED=true`、`HL_APP_REBALANCE_MONITOR_ENABLED=true`，但只处理网页中显式启用的规则，不执行交易。两类监控默认间隔均为 30 秒，快照最大年龄 30 秒；Web 用 `HL_APP_RISK_MONITOR_STALE_SECONDS=60` 判断监控是否过期。再平衡成功后默认冷却 `HL_APP_REBALANCE_COOLDOWN_SECONDS=300`。只启动 `web gateway` 的部署命令不会启动 worker，需要监控时应使用全服务命令或把 `worker` 加入启动列表。
+Docker worker 默认 `HL_APP_RISK_MONITOR_ENABLED=true`、`HL_APP_REBALANCE_MONITOR_ENABLED=true`，但只处理网页中显式启用的规则，不执行交易。两类监控默认间隔均为 30 秒，快照最大年龄 30 秒；普通永续风控和再平衡分别使用 risk（仓位、市场）与 positions（仓位、市场、挂单）轻量快照，Spot–Perp 仍使用完整快照。Web 用 `HL_APP_RISK_MONITOR_STALE_SECONDS=60` 判断监控是否过期。再平衡成功后默认冷却 `HL_APP_REBALANCE_COOLDOWN_SECONDS=300`。只启动 `web gateway` 的部署命令不会启动 worker，需要监控时应使用全服务命令或把 `worker` 加入启动列表。
 
 `deploy/hl-app-web.service.example`、`hl-app-worker.service.example` 和 `nginx.conf.example` 仅为模板，不启用。代理只暴露一个同源站点：`/api/v1` 到后端，其余 SPA fallback 到 dist。
 

@@ -186,6 +186,7 @@ stdout 上限；非 0 退出码、超时或非法 JSON 均为失败，不伪造�
 # /path/to/pairs.json 见 hl-dashboard-pairs.example.json
 hl-trader --config /固定路径/pairs.json dashboard --pair nbis-crwv --json
 hl-trader --config /固定路径/pairs.json dashboard --pair nbis-crwv --address 0x<账户地址> --json
+hl-trader --config /固定路径/pairs.json dashboard --pair nbis-crwv --address 0x<账户地址> --blocks risk --json
 hl-trader --config /固定路径/pairs.json dashboard --announcements --json
 ```
 

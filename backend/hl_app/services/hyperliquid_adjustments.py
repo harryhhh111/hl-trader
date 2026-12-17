@@ -165,7 +165,9 @@ def _invoke(
         raise AdjustmentError(422, detail or "调仓请求被拒绝")
     if execute:
         raise AdjustmentError(503, "调仓执行器未能返回可信结果；订单状态可能未知，请先核对，禁止直接重试")
-    raise AdjustmentError(503, f"调仓预览失败：{detail}" if detail else "调仓预览失败：执行器未返回结果")
+    message = f"调仓预览失败：{detail}" if detail else "调仓预览失败：执行器未返回结果"
+    status_code = 429 if "HTTP" in detail and "429" in detail else 503
+    raise AdjustmentError(status_code, message)
 
 
 def _base_argv(

@@ -128,9 +128,12 @@ def _apply_source(cursor, source_instance: str, event) -> None:
     parts = urlsplit(event.entry_url)
     if (
         parts.scheme != "https" or not parts.hostname or parts.username is not None
-        or parts.password is not None or event.allowed_domain.lower() != parts.hostname.lower()
+        or parts.password is not None
     ):
-        raise SyncStoreError("来源 entry_url 与 allowed_domain 不一致或不是 HTTPS")
+        raise SyncStoreError("来源 entry_url 必须是不带凭据的有效 HTTPS URL")
+    allowed_domain = parts.hostname.lower()
+    if event.allowed_domain is not None and event.allowed_domain.lower() != allowed_domain:
+        raise SyncStoreError("来源 entry_url 与 allowed_domain 不一致")
     natural = _source_natural_key(event)
     cursor.execute(
         "SELECT * FROM hl_news_sync_source_map WHERE source_instance = %s AND upstream_source_id = %s",
@@ -158,7 +161,7 @@ def _apply_source(cursor, source_instance: str, event) -> None:
                 """,
                 (
                     event.market, event.source_kind, event.platform, event.issuer_identifier,
-                    event.allowed_domain, event.entry_url, event.source_timezone, event.parser_version,
+                    allowed_domain, event.entry_url, event.source_timezone, event.parser_version,
                     event.interval_minutes, event.enabled, event.source_status, event.status_reason,
                 ),
             )
@@ -189,7 +192,7 @@ def _apply_source(cursor, source_instance: str, event) -> None:
             WHERE source_id = %s
             """,
             (
-                event.platform, event.allowed_domain, event.source_timezone, event.parser_version,
+                event.platform, allowed_domain, event.source_timezone, event.parser_version,
                 event.interval_minutes, event.enabled, event.source_status, event.status_reason, local_id,
             ),
         )

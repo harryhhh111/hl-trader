@@ -784,14 +784,21 @@ def get_pair_dashboard(pair_id: str, database_url: str | None = None, owner_acco
             return snapshot
 
 
-def get_pair_dashboard_for_account(pair_id: str, account_address: str) -> dict:
+def get_pair_dashboard_for_account(
+    pair_id: str, account_address: str, block_set: str | None = None,
+) -> dict:
+    if block_set not in {None, "risk", "positions"}:
+        raise ValueError(f"未知快照块集合: {block_set}")
     revision, pairs = load_pairs()
     descriptor = next((item for item in pairs if item["id"] == pair_id), None)
     if descriptor is None:
         raise LookupError(f"未知或停用的 pair: {pair_id}")
     descriptor = {**descriptor, "account_address": account_address.lower()}
+    collect_argv = ["--pair", pair_id, "--address", descriptor["account_address"]]
+    if block_set is not None:
+        collect_argv.extend(["--blocks", block_set])
     with _collector_sem:
-        snapshot = _run_dashboard(["--pair", pair_id, "--address", descriptor["account_address"]])
+        snapshot = _run_dashboard(collect_argv)
         return _validate_v2_snapshot(snapshot, descriptor, revision)
 
 

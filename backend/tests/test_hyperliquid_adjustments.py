@@ -87,6 +87,33 @@ def test_preview_retries_transient_process_failure_once(configured, monkeypatch)
     assert delays == [0.2]
 
 
+def test_preview_rate_limit_is_not_retried(configured, monkeypatch) -> None:
+    descriptor = next(item for item in pairs.load_pairs()[1] if item["id"] == "nbis-crwv")
+    calls = []
+
+    def invoke(*_args, **_kwargs):
+        calls.append(1)
+        raise adjustments.AdjustmentError(429, "调仓预览失败：HTTP 层错误 429")
+
+    monkeypatch.setattr(adjustments, "_invoke", invoke)
+    with pytest.raises(adjustments.AdjustmentError) as error:
+        adjustments._run(descriptor, ADDRESS_LOWER, Decimal("2000"), False)
+    assert error.value.status_code == 429
+    assert len(calls) == 1
+
+
+def test_executor_http_429_is_classified_for_retry_guard(configured, monkeypatch) -> None:
+    descriptor = next(item for item in pairs.load_pairs()[1] if item["id"] == "nbis-crwv")
+    argv = adjustments._base_argv(descriptor, ADDRESS_LOWER, Decimal("2000"), "adjust")
+    monkeypatch.setattr(adjustments.subprocess, "Popen", lambda *_args, **_kwargs: SimpleNamespace(returncode=1))
+    monkeypatch.setattr(
+        adjustments, "communicate_bounded", lambda *_args: ("", "失败: HTTP 层错误: HTTP 429"),
+    )
+    with pytest.raises(adjustments.AdjustmentError) as error:
+        adjustments._invoke(argv, descriptor, ADDRESS_LOWER, Decimal("2000"), False)
+    assert error.value.status_code == 429
+
+
 def test_preview_timeout_is_not_retried(configured, monkeypatch) -> None:
     descriptor = next(item for item in pairs.load_pairs()[1] if item["id"] == "nbis-crwv")
     calls = []
