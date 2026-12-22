@@ -134,6 +134,9 @@ enum Commands {
     AdjustQuote {
         #[arg(long)]
         pair: String,
+        /// 已解析市场元数据的短期缓存目录；仅盘口查询复用，预览与下单仍实时读取。
+        #[arg(long)]
+        metadata_cache_dir: Option<PathBuf>,
         #[arg(long, required = true)]
         json: bool,
     },
@@ -431,7 +434,11 @@ async fn main() -> ExitCode {
         }
         Commands::Open { notional, execute } => cmd_open(&config_path, notional, execute).await,
         Commands::Close { execute } => cmd_close(&config_path, execute).await,
-        Commands::AdjustQuote { pair, json: _ } => cmd_adjust_quote(&config_path, &pair).await,
+        Commands::AdjustQuote {
+            pair,
+            metadata_cache_dir,
+            json: _,
+        } => cmd_adjust_quote(&config_path, &pair, metadata_cache_dir.as_deref()).await,
         Commands::Adjust {
             pair,
             address,
@@ -1433,7 +1440,11 @@ async fn cmd_adjust_preflight(
     }
 }
 
-async fn cmd_adjust_quote(config_path: &std::path::Path, pair_id: &str) -> ExitCode {
+async fn cmd_adjust_quote(
+    config_path: &std::path::Path,
+    pair_id: &str,
+    metadata_cache_directory: Option<&std::path::Path>,
+) -> ExitCode {
     let config = match dashboard::config::load(config_path) {
         Ok(config) => config,
         Err(error) => return usage_err(format!("pair 配置错误: {error}")),
@@ -1443,7 +1454,15 @@ async fn cmd_adjust_quote(config_path: &std::path::Path, pair_id: &str) -> ExitC
         None => return usage_err(format!("未知或停用的 pair: {pair_id}")),
     };
     let adapter = Adapter::for_network(pair.descriptor.network);
-    match adjust::collect_adjustment_quote(&adapter, pair, config_path, &config.revision).await {
+    match adjust::collect_adjustment_quote(
+        &adapter,
+        pair,
+        config_path,
+        &config.revision,
+        metadata_cache_directory,
+    )
+    .await
+    {
         Ok(quote) => match serde_json::to_string(&quote) {
             Ok(json) => {
                 println!("{json}");

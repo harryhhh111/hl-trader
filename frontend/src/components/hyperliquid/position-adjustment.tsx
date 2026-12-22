@@ -323,7 +323,7 @@ export function PositionAdjustment({ descriptor, configRevision, initialTarget =
             data={preflight.data} error={preflight.error} loading={preflight.isPending} refreshing={preflight.isFetching}
             busy={busy} onRefresh={() => void preflight.refetch()} onSettingsChanged={settingsChanged} />}
 
-          <p className="text-xs text-muted-foreground">每腿保护价受计划中间价 ±{(slippageBps / 100).toFixed(2)}% 限制。托管执行会先复核所有待下单腿的整笔可见深度，再在同一批量 IOC 请求中提交；同批提交不保证原子成交，仍会逐腿核对结果。</p>
+          <p className="text-xs text-muted-foreground">每腿保护价受计划中间价 ±{(slippageBps / 100).toFixed(2)}% 限制。托管执行会先复核所有待下单腿的整笔可见深度；同类资产使用同一批量 IOC 请求，Spot–Perp 按资产类别分批提交。任一失败会停止后续发送，结果逐腿核对。</p>
           <section aria-label="实时盘口" className="rounded-md border p-3 text-sm">
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium">实时盘口（每 5 秒更新）</span>

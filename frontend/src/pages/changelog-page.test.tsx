@@ -12,6 +12,8 @@ import { ChangelogPage } from './changelog-page';
 test('更新日志按日期倒序展示功能、体验和安全改动', () => {
   const html = renderToString(<ChangelogPage />);
   assert.match(html, /更新日志/);
+  assert.match(html, /2026-12-22/);
+  assert.match(html, /混合 Pair 按资产类别提交/);
   assert.match(html, /2026-12-15/);
   assert.match(html, /两腿同批提交与失败恢复/);
   assert.match(html, /0.10%/);

@@ -80,6 +80,9 @@ def _collect(descriptor: dict, revision: str) -> dict:
     if not binary or not config:
         raise AdjustmentError(503, "盘口执行器未配置")
     argv = [binary, "--config", config, "adjust-quote", "--pair", descriptor["id"], "--json"]
+    metadata_cache = os.environ.get("HL_APP_METADATA_CACHE_DIR", "").strip()
+    if metadata_cache:
+        argv.extend(["--metadata-cache-dir", metadata_cache])
     try:
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as exc:

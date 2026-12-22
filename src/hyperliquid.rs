@@ -339,6 +339,14 @@ fn place_outcomes(
     statuses: Vec<OrderResponseStatus>,
     expected: usize,
 ) -> Result<Vec<PlaceOutcome>, AdapterError> {
+    if expected > 1
+        && statuses.len() == 1
+        && let OrderResponseStatus::Error(message) = &statuses[0]
+    {
+        return Ok((0..expected)
+            .map(|_| PlaceOutcome::Rejected(message.clone()))
+            .collect());
+    }
     if statuses.len() != expected {
         return Err(AdapterError::BadResponse(format!(
             "下单响应状态数量不匹配：预期 {expected}，实际 {}",

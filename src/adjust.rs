@@ -394,6 +394,141 @@ async fn reconcile_report_positions(
     Ok(())
 }
 
+const QUOTE_METADATA_CACHE_TTL_SECONDS: u64 = 300;
+const QUOTE_METADATA_CACHE_SCHEMA_VERSION: u8 = 1;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedQuoteLeg {
+    leg: config::PairLeg,
+    book_coin: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedQuoteMarkets {
+    schema_version: u8,
+    network: String,
+    pair_id: String,
+    config_revision: String,
+    expires_at_epoch_s: u64,
+    legs: [CachedQuoteLeg; 2],
+}
+
+fn quote_metadata_cache_path(
+    directory: &Path,
+    pair: &DashboardPair,
+    config_revision: &str,
+) -> PathBuf {
+    directory.join(format!(
+        "{}-{}-{config_revision}.json",
+        pair.descriptor.network.label(),
+        pair.descriptor.id
+    ))
+}
+
+fn quote_cache_legs_match(pair: &DashboardPair, cached: &[CachedQuoteLeg; 2]) -> bool {
+    pair.descriptor
+        .resolved_legs()
+        .iter()
+        .zip(cached.iter())
+        .all(|(expected, cached)| {
+            cached.leg == *expected
+                && match expected.kind {
+                    config::LegKind::Perp => cached.book_coin == expected.coin,
+                    config::LegKind::Spot => {
+                        cached.book_coin.strip_prefix('@').is_some_and(|index| {
+                            !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                    }
+                }
+        })
+}
+
+fn load_cached_quote_book_coins(
+    directory: &Path,
+    pair: &DashboardPair,
+    config_revision: &str,
+) -> Option<[String; 2]> {
+    let text =
+        fs::read_to_string(quote_metadata_cache_path(directory, pair, config_revision)).ok()?;
+    let cached: CachedQuoteMarkets = serde_json::from_str(&text).ok()?;
+    let now = crate::hyperliquid::now_epoch_ms().ok()? / 1000;
+    if cached.schema_version != QUOTE_METADATA_CACHE_SCHEMA_VERSION
+        || cached.network != pair.descriptor.network.label()
+        || cached.pair_id != pair.descriptor.id
+        || cached.config_revision != config_revision
+        || cached.expires_at_epoch_s <= now
+        || !quote_cache_legs_match(pair, &cached.legs)
+    {
+        return None;
+    }
+    Some(cached.legs.map(|leg| leg.book_coin))
+}
+
+fn save_cached_quote_markets(
+    directory: &Path,
+    pair: &DashboardPair,
+    config_revision: &str,
+    legs: &[CachedQuoteLeg; 2],
+) {
+    let path = quote_metadata_cache_path(directory, pair, config_revision);
+    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        fs::create_dir_all(directory)?;
+        let cached = CachedQuoteMarkets {
+            schema_version: QUOTE_METADATA_CACHE_SCHEMA_VERSION,
+            network: pair.descriptor.network.label().into(),
+            pair_id: pair.descriptor.id.clone(),
+            config_revision: config_revision.into(),
+            expires_at_epoch_s: crate::hyperliquid::now_epoch_ms()? / 1000
+                + QUOTE_METADATA_CACHE_TTL_SECONDS,
+            legs: legs.clone(),
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        use std::io::Write as _;
+        file.write_all(serde_json::to_string(&cached)?.as_bytes())?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+}
+
+async fn quote_book_coins(
+    adapter: &Adapter,
+    pair: &DashboardPair,
+    config_revision: &str,
+    cache_directory: Option<&Path>,
+) -> Result<[String; 2], AdjustError> {
+    if let Some(directory) = cache_directory
+        && let Some(coins) = load_cached_quote_book_coins(directory, pair, config_revision)
+    {
+        return Ok(coins);
+    }
+    let markets = adapter.trade_markets(&pair.descriptor).await?;
+    let configured = pair.descriptor.resolved_legs();
+    let legs = [
+        CachedQuoteLeg {
+            leg: configured[0].clone(),
+            book_coin: markets[0].api_coin().into(),
+        },
+        CachedQuoteLeg {
+            leg: configured[1].clone(),
+            book_coin: markets[1].api_coin().into(),
+        },
+    ];
+    if let Some(directory) = cache_directory {
+        save_cached_quote_markets(directory, pair, config_revision, &legs);
+    }
+    Ok([legs[0].book_coin.clone(), legs[1].book_coin.clone()])
+}
+
 #[derive(Debug, Serialize)]
 pub struct AdjustmentQuoteLeg {
     pub coin: String,
@@ -439,9 +574,16 @@ pub async fn collect_adjustment_quote(
     pair: &DashboardPair,
     config_path: &Path,
     config_revision: &str,
+    metadata_cache_directory: Option<&Path>,
 ) -> Result<AdjustmentQuote, AdjustError> {
     with_null_response_retry(|| {
-        collect_adjustment_quote_once(adapter, pair, config_path, config_revision)
+        collect_adjustment_quote_once(
+            adapter,
+            pair,
+            config_path,
+            config_revision,
+            metadata_cache_directory,
+        )
     })
     .await
 }
@@ -451,11 +593,13 @@ async fn collect_adjustment_quote_once(
     pair: &DashboardPair,
     config_path: &Path,
     config_revision: &str,
+    metadata_cache_directory: Option<&Path>,
 ) -> Result<AdjustmentQuote, AdjustError> {
     let mut legs = Vec::with_capacity(2);
-    let markets = adapter.trade_markets(&pair.descriptor).await?;
-    for (coin, market) in pair.descriptor.coins.iter().zip(markets.iter()) {
-        let book = adapter.bbo(market.api_coin()).await?;
+    let book_coins =
+        quote_book_coins(adapter, pair, config_revision, metadata_cache_directory).await?;
+    for (coin, book_coin) in pair.descriptor.coins.iter().zip(book_coins.iter()) {
+        let book = adapter.bbo(book_coin).await?;
         let mid = mid(&book, coin)?;
         let book_time = chrono::DateTime::from_timestamp_millis(book.time_ms as i64)
             .ok_or_else(|| AdjustError::Refused(format!("{coin} 盘口时间非法")))?
@@ -535,6 +679,14 @@ struct Plan {
 }
 
 async fn build_plan(
+    adapter: &Adapter,
+    request: &AdjustRequest<'_>,
+    action_id: Option<String>,
+) -> Result<Plan, AdjustError> {
+    with_null_response_retry(|| build_plan_once(adapter, request, action_id.clone())).await
+}
+
+async fn build_plan_once(
     adapter: &Adapter,
     request: &AdjustRequest<'_>,
     action_id: Option<String>,
@@ -940,26 +1092,31 @@ pub async fn run_adjust(
         save_after_write(&store, &report)?;
         return Ok(report);
     }
-    if let Err(error) = crate::preflight::guard_increase(adapter, request, &report.legs).await {
+    if let Err(error) = with_null_response_retry(|| {
+        crate::preflight::guard_increase(adapter, request, &report.legs)
+    })
+    .await
+    {
         finish_known(&mut report, error.to_string());
         save_after_write(&store, &report)?;
         return Ok(report);
     }
     for index in &order_indices {
-        let latest = match latest_depth(adapter, &report.legs[*index]).await {
-            Ok(price) => price,
-            Err(error) => {
-                report.legs[*index].depth = None;
-                return stop_before_send(
-                    &store,
-                    report,
-                    format!(
-                        "{} 发送前刷新盘口失败，已取消本次两腿提交: {error}",
-                        plan.markets[*index].coin()
-                    ),
-                );
-            }
-        };
+        let latest =
+            match with_null_response_retry(|| latest_depth(adapter, &report.legs[*index])).await {
+                Ok(price) => price,
+                Err(error) => {
+                    report.legs[*index].depth = None;
+                    return stop_before_send(
+                        &store,
+                        report,
+                        format!(
+                            "{} 发送前刷新盘口失败，已取消本次两腿提交: {error}",
+                            plan.markets[*index].coin()
+                        ),
+                    );
+                }
+            };
         report.legs[*index].depth = Some(latest);
         if report.legs[*index].order_qty * report.legs[*index].protect_px < Decimal::TEN {
             return stop_before_send(
@@ -974,12 +1131,20 @@ pub async fn run_adjust(
     }
 
     report.status = AdjustmentStatus::Executing;
-    report
-        .diagnostics
-        .push("本次 IOC 订单在同一批量请求中提交；批量不代表原子成交，结果逐腿核对".into());
-    let mut intents = Vec::with_capacity(order_indices.len());
-    for index in &order_indices {
-        let leg = &mut report.legs[*index];
+    let split_asset_classes = order_indices
+        .iter()
+        .any(|index| matches!(plan.markets[*index], TradeMarket::Spot(_)))
+        && order_indices
+            .iter()
+            .any(|index| matches!(plan.markets[*index], TradeMarket::Perp(_)));
+    report.diagnostics.push(if split_asset_classes {
+        "Spot 与 Perp 属于不同资产类别，按减仓优先逐腿分批提交；前一批未全部成交或结果未知时停止后续发送".into()
+    } else {
+        "本次 IOC 订单在同一批量请求中提交；批量不代表原子成交，结果逐腿核对".into()
+    });
+    let mut order_groups: Vec<Vec<(usize, OrderIntent)>> = Vec::new();
+    for index in order_indices.iter().copied() {
+        let leg = &mut report.legs[index];
         let cloid = parse_cloid(
             leg.cloid
                 .as_deref()
@@ -987,7 +1152,7 @@ pub async fn run_adjust(
         )
         .map_err(AdjustError::State)?;
         leg.status = AdjustmentLegStatus::Pending;
-        intents.push(OrderIntent {
+        let intent = OrderIntent {
             asset: leg.asset,
             buy: leg.action == "buy",
             price: leg.protect_px,
@@ -995,33 +1160,58 @@ pub async fn run_adjust(
             cloid,
             tif: hypersdk::hypercore::types::TimeInForce::Ioc,
             reduce_only: leg.reduce_only,
-        });
+        };
+        if split_asset_classes || order_groups.is_empty() {
+            order_groups.push(vec![(index, intent)]);
+        } else {
+            order_groups
+                .last_mut()
+                .expect("checked above")
+                .push((index, intent));
+        }
     }
     store.save(&report)?;
-    let outcomes = adapter.place_orders(signer, &intents).await;
-    match outcomes {
-        Ok(outcomes) => {
-            for (index, outcome) in order_indices.iter().zip(outcomes) {
-                let leg = &mut report.legs[*index];
-                let result = classify_place_result(Ok(outcome), leg.order_qty);
-                apply_leg_result(leg, result);
+    for group in order_groups {
+        let (indices, intents): (Vec<usize>, Vec<OrderIntent>) = group.into_iter().unzip();
+        let outcomes = adapter.place_orders(signer, &intents).await;
+        match outcomes {
+            Ok(outcomes) => {
+                for (index, outcome) in indices.iter().zip(outcomes) {
+                    let leg = &mut report.legs[*index];
+                    let result = classify_place_result(Ok(outcome), leg.order_qty);
+                    apply_leg_result(leg, result);
+                }
+            }
+            Err(error) => {
+                let rejected = matches!(
+                    error,
+                    AdapterError::Permission(_) | AdapterError::Rejected(_)
+                );
+                let detail = error.to_string();
+                for index in &indices {
+                    let leg = &mut report.legs[*index];
+                    if rejected {
+                        leg.status = AdjustmentLegStatus::Rejected;
+                    } else {
+                        leg.status = AdjustmentLegStatus::Unknown;
+                    }
+                    leg.result = Some(detail.clone());
+                }
             }
         }
-        Err(error) => {
-            let rejected = matches!(
-                error,
-                AdapterError::Permission(_) | AdapterError::Rejected(_)
-            );
-            let detail = error.to_string();
-            for index in &order_indices {
-                let leg = &mut report.legs[*index];
-                if rejected {
-                    leg.status = AdjustmentLegStatus::Rejected;
-                } else {
-                    leg.status = AdjustmentLegStatus::Unknown;
+        save_after_write(&store, &report)?;
+        if indices
+            .iter()
+            .any(|index| report.legs[*index].status != AdjustmentLegStatus::Filled)
+        {
+            for leg in &mut report.legs {
+                if leg.status == AdjustmentLegStatus::Pending {
+                    leg.status = AdjustmentLegStatus::NotSent;
+                    leg.result = Some("前一批订单未全部成交或结果未知，本腿未发送".into());
                 }
-                leg.result = Some(detail.clone());
             }
+            save_after_write(&store, &report)?;
+            break;
         }
     }
     let unknown_details: Vec<String> = order_indices
@@ -1039,7 +1229,7 @@ pub async fn run_adjust(
     if !unknown_details.is_empty() {
         finish_unknown(
             &mut report,
-            format!("同批订单存在待核对结果：{}", unknown_details.join("；")),
+            format!("订单存在待核对结果：{}", unknown_details.join("；")),
         );
         save_after_write(&store, &report)?;
         return Ok(report);
@@ -1064,16 +1254,23 @@ pub async fn run_adjust(
     if !incomplete_details.is_empty() {
         finish_known(
             &mut report,
-            format!("同批订单未全部成交：{}", incomplete_details.join("；")),
+            format!(
+                "订单未全部成交或已被拒绝：{}",
+                incomplete_details.join("；")
+            ),
         );
         save_after_write(&store, &report)?;
         return Ok(report);
     }
     save_after_write(&store, &report)?;
 
-    let actual = match adapter
-        .pair_account(request.account, &request.pair.descriptor)
-        .await
+    let actual = match with_null_response_retry(|| async {
+        adapter
+            .pair_account(request.account, &request.pair.descriptor)
+            .await
+            .map_err(AdjustError::from)
+    })
+    .await
     {
         Ok(account) => account,
         Err(error) => {
@@ -1517,9 +1714,13 @@ pub async fn submit_browser_adjustment(
         }
     }
 
-    let actual = match adapter
-        .pair_account(request.account, &request.pair.descriptor)
-        .await
+    let actual = match with_null_response_retry(|| async {
+        adapter
+            .pair_account(request.account, &request.pair.descriptor)
+            .await
+            .map_err(AdjustError::from)
+    })
+    .await
     {
         Ok(account) => account,
         Err(error) => {
@@ -1565,6 +1766,8 @@ mod tests {
         margin_mode: Arc<Mutex<String>>,
         settings_reads: Arc<AtomicUsize>,
         books: BookQueues,
+        metadata_calls: Arc<AtomicUsize>,
+        reject_spot_order: Arc<AtomicBool>,
     }
 
     impl Fixture {
@@ -1610,7 +1813,7 @@ mod tests {
         .to_string()
     }
 
-    fn mock_accounts(server: &MockServer, accounts: Vec<String>) {
+    fn mock_accounts(server: &MockServer, accounts: Vec<String>, open_orders: Vec<String>) {
         let next = AtomicUsize::new(0);
         server.mock(|when, then| {
             when.method(httpmock::Method::POST)
@@ -1625,46 +1828,85 @@ mod tests {
                     .build()
             });
         });
+        let next = AtomicUsize::new(0);
         server.mock(|when, then| {
             when.method(httpmock::Method::POST)
                 .path("/info")
                 .body_includes("frontendOpenOrders")
                 .body_includes(r#""dex":"xyz""#);
-            then.status(200).body("[]");
+            then.respond_with(move |_| {
+                let index = next
+                    .fetch_add(1, Ordering::SeqCst)
+                    .min(open_orders.len() - 1);
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(open_orders[index].clone())
+                    .build()
+            });
         });
     }
 
-    fn mock_markets(server: &MockServer, margin_mode: Option<&str>) -> BookQueues {
-        server.mock(|when, then| {
+    fn mock_markets(
+        server: &MockServer,
+        margin_mode: Option<&str>,
+    ) -> (BookQueues, Arc<AtomicUsize>) {
+        let metadata_calls = Arc::new(AtomicUsize::new(0));
+        let calls = metadata_calls.clone();
+        server.mock(move |when, then| {
             when.method(httpmock::Method::POST)
                 .path("/info")
                 .body_includes(r#""type":"perpDexs""#);
-            then.status(200).body(r#"[null,{"name":"xyz"}]"#);
+            let calls = calls.clone();
+            then.respond_with(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(r#"[null,{"name":"xyz"}]"#)
+                    .build()
+            });
         });
-        server.mock(|when, then| {
+        let calls = metadata_calls.clone();
+        server.mock(move |when, then| {
             when.method(httpmock::Method::POST)
                 .path("/info")
                 .body_includes(r#""type":"spotMeta""#);
-            then.status(200).body(
-                r#"{
-                "universe": [],
-                "tokens": [{"name":"USDC","index":0,"tokenId":"0x00000000000000000000000000000000",
-                    "szDecimals":8,"weiDecimals":8,"evmContract":null}]
-            }"#,
-            );
+            let calls = calls.clone();
+            then.respond_with(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(
+                        r#"{
+                        "universe": [],
+                        "tokens": [{"name":"USDC","index":0,"tokenId":"0x00000000000000000000000000000000",
+                            "szDecimals":8,"weiDecimals":8,"evmContract":null}]
+                    }"#,
+                    )
+                    .build()
+            });
         });
-        server.mock(|when, then| {
+        let calls = metadata_calls.clone();
+        server.mock(move |when, then| {
             when.method(httpmock::Method::POST)
                 .path("/info")
                 .body_includes(r#""type":"meta""#)
                 .body_includes(r#""dex":"xyz""#);
-            then.status(200).json_body(serde_json::json!({
+            let calls = calls.clone();
+            let body = serde_json::json!({
                 "universe": (["xyz:NBIS", "xyz:CRWV"].map(|coin| serde_json::json!({
                     "szDecimals": 2, "name": coin, "maxLeverage": 5,
                     "onlyIsolated": margin_mode == Some("onlyIsolated"),
                     "marginMode": margin_mode.filter(|mode| *mode != "onlyIsolated")
                 }))), "collateralToken": 0
-            }));
+            })
+            .to_string();
+            then.respond_with(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(body.clone())
+                    .build()
+            });
         });
         let books: BookQueues = Arc::new(Mutex::new(HashMap::from([
             (
@@ -1701,7 +1943,7 @@ mod tests {
                 });
             });
         }
-        books
+        (books, metadata_calls)
     }
 
     async fn setup(accounts: Vec<String>) -> (MockServer, Fixture) {
@@ -1712,9 +1954,17 @@ mod tests {
         accounts: Vec<String>,
         margin_mode: Option<&str>,
     ) -> (MockServer, Fixture) {
+        setup_with_open_orders(accounts, margin_mode, vec!["[]".into()]).await
+    }
+
+    async fn setup_with_open_orders(
+        accounts: Vec<String>,
+        margin_mode: Option<&str>,
+        open_orders: Vec<String>,
+    ) -> (MockServer, Fixture) {
         let server = MockServer::start_async().await;
-        let books = mock_markets(&server, margin_mode);
-        mock_accounts(&server, accounts);
+        let (books, metadata_calls) = mock_markets(&server, margin_mode);
+        mock_accounts(&server, accounts, open_orders);
         let leverage = Arc::new(AtomicUsize::new(3));
         let margin_mode = Arc::new(Mutex::new("cross".to_string()));
         let settings_reads = Arc::new(AtomicUsize::new(0));
@@ -1764,6 +2014,8 @@ mod tests {
                 margin_mode,
                 settings_reads,
                 books,
+                metadata_calls,
+                reject_spot_order: Arc::new(AtomicBool::new(false)),
             },
         )
     }
@@ -1773,30 +2025,63 @@ mod tests {
     }
 
     async fn mixed_setup_with_ubtc(usdc: &str, initial_ubtc: &str) -> (MockServer, Fixture) {
+        mixed_setup_with_options(usdc, initial_ubtc, None).await
+    }
+
+    async fn mixed_setup_with_options(
+        usdc: &str,
+        initial_ubtc: &str,
+        null_open_order_call: Option<usize>,
+    ) -> (MockServer, Fixture) {
         let server = MockServer::start_async().await;
-        server.mock(|when, then| {
+        let metadata_calls = Arc::new(AtomicUsize::new(0));
+        let calls = metadata_calls.clone();
+        server.mock(move |when, then| {
             when.method(httpmock::Method::POST)
                 .path("/info")
                 .body_includes(r#""type":"perpDexs""#);
-            then.status(200).body(r#"[null,{"name":"xyz"}]"#);
+            let calls = calls.clone();
+            then.respond_with(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(r#"[null,{"name":"xyz"}]"#)
+                    .build()
+            });
         });
-        server.mock(|when, then| {
+        let calls = metadata_calls.clone();
+        server.mock(move |when, then| {
             when.method(httpmock::Method::POST).path("/info").body_includes(r#""type":"spotMeta""#);
-            then.status(200).json_body(serde_json::json!({
-                "universe": [{"name":"@142","index":142,"tokens":[197,0],"isCanonical":false}],
-                "tokens": [
-                    {"name":"USDC","index":0,"tokenId":"0x00000000000000000000000000000000","szDecimals":8,"weiDecimals":8,"evmContract":null},
-                    {"name":"UBTC","index":197,"tokenId":"0x8f254b963e8468305d409b33aa137c67","szDecimals":5,"weiDecimals":10,"evmContract":null,"fullName":"Unit Bitcoin"}
-                ]
-            }));
+            let calls = calls.clone();
+            then.respond_with(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(serde_json::json!({
+                        "universe": [{"name":"@142","index":142,"tokens":[197,0],"isCanonical":false}],
+                        "tokens": [
+                            {"name":"USDC","index":0,"tokenId":"0x00000000000000000000000000000000","szDecimals":8,"weiDecimals":8,"evmContract":null},
+                            {"name":"UBTC","index":197,"tokenId":"0x8f254b963e8468305d409b33aa137c67","szDecimals":5,"weiDecimals":10,"evmContract":null,"fullName":"Unit Bitcoin"}
+                        ]
+                    }).to_string())
+                    .build()
+            });
         });
-        server.mock(|when, then| {
+        let calls = metadata_calls.clone();
+        server.mock(move |when, then| {
             when.method(httpmock::Method::POST).path("/info")
                 .body_includes(r#""type":"meta""#).body_includes(r#""dex":"xyz""#);
-            then.status(200).json_body(serde_json::json!({
-                "universe": [{"szDecimals":3,"name":"xyz:MSTR","maxLeverage":10,"onlyIsolated":true,"marginMode":"noCross"}],
-                "collateralToken":0
-            }));
+            let calls = calls.clone();
+            then.respond_with(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(serde_json::json!({
+                        "universe": [{"szDecimals":3,"name":"xyz:MSTR","maxLeverage":10,"onlyIsolated":true,"marginMode":"noCross"}],
+                        "collateralToken":0
+                    }).to_string())
+                    .build()
+            });
         });
         let spot_filled = Arc::new(AtomicBool::new(false));
         let perp_filled = Arc::new(AtomicBool::new(false));
@@ -1849,11 +2134,22 @@ mod tests {
                 }).to_string()).build()
             });
         });
-        server.mock(|when, then| {
+        server.mock(move |when, then| {
             when.method(httpmock::Method::POST)
                 .path("/info")
                 .body_includes("frontendOpenOrders");
-            then.status(200).body("[]");
+            let calls = Arc::new(AtomicUsize::new(0));
+            then.respond_with(move |_| {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(if null_open_order_call == Some(call) {
+                        "null"
+                    } else {
+                        "[]"
+                    })
+                    .build()
+            });
         });
         for (coin, bid, ask) in [
             ("@142", "49999", "50001"),
@@ -1887,24 +2183,44 @@ mod tests {
             ]));
         });
         let spot_flag = spot_filled.clone();
-        let perp_flag = perp_filled.clone();
+        let reject_spot = Arc::new(AtomicBool::new(false));
+        let reject_flag = reject_spot.clone();
         server.mock(move |when, then| {
             when.method(httpmock::Method::POST)
                 .path("/exchange")
                 .body_includes(r#""a":10142"#)
-                .body_includes(r#""a":110000"#)
+                .body_excludes(r#""a":110000"#)
                 .body_includes(r#""r":false"#);
             let spot_flag = spot_flag.clone();
+            let reject_flag = reject_flag.clone();
+            then.respond_with(move |_| {
+                let rejected = reject_flag.load(Ordering::SeqCst);
+                if !rejected {
+                    spot_flag.store(true, Ordering::SeqCst);
+                }
+                httpmock::HttpMockResponse::builder()
+                    .status(200)
+                    .body(order_batch(vec![if rejected {
+                        serde_json::json!({"error":"spot rejected"})
+                    } else {
+                        fill_status(1, "0.02", "50000")
+                    }]))
+                    .build()
+            });
+        });
+        let perp_flag = perp_filled.clone();
+        server.mock(move |when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/exchange")
+                .body_includes(r#""a":110000"#)
+                .body_excludes(r#""a":10142"#)
+                .body_includes(r#""r":false"#);
             let perp_flag = perp_flag.clone();
             then.respond_with(move |_| {
-                spot_flag.store(true, Ordering::SeqCst);
                 perp_flag.store(true, Ordering::SeqCst);
                 httpmock::HttpMockResponse::builder()
                     .status(200)
-                    .body(order_batch(vec![
-                        fill_status(1, "0.02", "50000"),
-                        fill_status(2, "10", "100"),
-                    ]))
+                    .body(order_batch(vec![fill_status(2, "10", "100")]))
                     .build()
             });
         });
@@ -1934,6 +2250,8 @@ mod tests {
                 margin_mode: Arc::new(Mutex::new("isolated".into())),
                 settings_reads: Arc::new(AtomicUsize::new(0)),
                 books,
+                metadata_calls,
+                reject_spot_order: reject_spot,
             },
         )
     }
@@ -2119,6 +2437,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_spot_rejection_stops_perp_order() {
+        let (_server, fixture) = mixed_setup("10000").await;
+        fixture.reject_spot_order.store(true, Ordering::SeqCst);
+        let report = run_adjust(
+            &Adapter::with_base_url(&_server.base_url()),
+            Some(&signer()),
+            &fixture.request(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.status, AdjustmentStatus::Incomplete);
+        assert_eq!(report.legs[0].status, AdjustmentLegStatus::Rejected);
+        assert_eq!(report.legs[0].result.as_deref(), Some("spot rejected"));
+        assert_eq!(report.legs[1].status, AdjustmentLegStatus::NotSent);
+        assert_eq!(report.legs[1].confirmed_qty, Decimal::ZERO);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|item| item.contains("不同资产类别"))
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_preflight_null_retries_before_either_order() {
+        let (server, fixture) = mixed_setup_with_options("10000", "0.02", Some(1)).await;
+        let report = run_adjust(
+            &Adapter::with_base_url(&server.base_url()),
+            Some(&signer()),
+            &fixture.request(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.status, AdjustmentStatus::Succeeded, "{report:?}");
+        assert!(
+            report
+                .legs
+                .iter()
+                .all(|leg| leg.status == AdjustmentLegStatus::Filled)
+        );
+    }
+
+    #[tokio::test]
     async fn spot_fee_balance_delta_is_floored_to_lot_size() {
         let (_server, fixture) = mixed_setup_with_ubtc("10000", "0.0210052861").await;
         let mut request = fixture.request();
@@ -2240,6 +2603,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preview_retries_transient_null_open_orders_response() {
+        let (_server, fixture) = setup_with_open_orders(
+            vec![account("0", "0")],
+            None,
+            vec!["null".into(), "[]".into()],
+        )
+        .await;
+        let report = run_adjust(
+            &Adapter::with_base_url(&_server.base_url()),
+            None,
+            &fixture.request(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.status, AdjustmentStatus::Preview);
+    }
+
+    #[tokio::test]
+    async fn execute_retries_transient_null_account_read() {
+        let (server, fixture) = setup_with_open_orders(
+            vec![account("0", "0"), account("200", "-40")],
+            None,
+            vec!["[]".into(), "null".into(), "[]".into()],
+        )
+        .await;
+        {
+            let mut books = fixture.books.lock().unwrap();
+            books
+                .get_mut("xyz:NBIS")
+                .unwrap()
+                .push_back(("10".into(), "10.002".into()));
+            books
+                .get_mut("xyz:CRWV")
+                .unwrap()
+                .push_back(("49.998".into(), "50.002".into()));
+        }
+        server.mock(|when, then| {
+            when.method(httpmock::Method::POST).path("/exchange");
+            then.status(200).body(order_batch(vec![
+                fill_status(11, "200", "10.002"),
+                fill_status(12, "40", "49.998"),
+            ]));
+        });
+        let report = run_adjust(
+            &Adapter::with_base_url(&server.base_url()),
+            Some(&signer()),
+            &fixture.request(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.status, AdjustmentStatus::Succeeded, "{report:?}");
+    }
+
+    #[tokio::test]
     async fn quote_returns_both_books_without_exchange_requests() {
         let (server, fixture) = setup(vec![account("0", "0")]).await;
         let quote = collect_adjustment_quote(
@@ -2247,6 +2666,7 @@ mod tests {
             &fixture.pair,
             &fixture.path,
             &fixture.config.revision,
+            None,
         )
         .await
         .unwrap();
@@ -2255,6 +2675,134 @@ mod tests {
         assert_eq!(quote.legs[0].mid, Decimal::TEN);
         assert_eq!(quote.legs[1].mid, Decimal::new(50, 0));
         assert!(quote.legs[0].book_time.ends_with('Z'));
+    }
+
+    #[tokio::test]
+    async fn quote_reuses_cached_metadata_across_adapters_but_refreshes_books() {
+        let (server, fixture) = setup(vec![account("0", "0")]).await;
+        fixture
+            .books
+            .lock()
+            .unwrap()
+            .get_mut("xyz:NBIS")
+            .unwrap()
+            .push_back(("10.999".into(), "11.001".into()));
+        let cache = fixture.state_dir.join("metadata-cache");
+        let first = collect_adjustment_quote(
+            &Adapter::with_base_url(&server.base_url()),
+            &fixture.pair,
+            &fixture.path,
+            &fixture.config.revision,
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        let second = collect_adjustment_quote(
+            &Adapter::with_base_url(&server.base_url()),
+            &fixture.pair,
+            &fixture.path,
+            &fixture.config.revision,
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.legs[0].mid, Decimal::TEN);
+        assert_eq!(second.legs[0].mid, Decimal::new(11, 0));
+        assert_eq!(fixture.metadata_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn quote_rejects_cached_book_coin_identity_mismatch() {
+        let (server, fixture) = setup(vec![account("0", "0")]).await;
+        let cache = fixture.state_dir.join("metadata-cache");
+        collect_adjustment_quote(
+            &Adapter::with_base_url(&server.base_url()),
+            &fixture.pair,
+            &fixture.path,
+            &fixture.config.revision,
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        let path = quote_metadata_cache_path(&cache, &fixture.pair, &fixture.config.revision);
+        let mut cached: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        cached["legs"][0]["book_coin"] = "xyz:CRWV".into();
+        fs::write(&path, serde_json::to_string(&cached).unwrap()).unwrap();
+        collect_adjustment_quote(
+            &Adapter::with_base_url(&server.base_url()),
+            &fixture.pair,
+            &fixture.path,
+            &fixture.config.revision,
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fixture.metadata_calls.load(Ordering::SeqCst), 6);
+        let restored: CachedQuoteMarkets =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(restored.legs[0].book_coin, "xyz:NBIS");
+    }
+
+    #[tokio::test]
+    async fn quote_refreshes_expired_metadata() {
+        let (server, fixture) = setup(vec![account("0", "0")]).await;
+        let cache = fixture.state_dir.join("metadata-cache");
+        collect_adjustment_quote(
+            &Adapter::with_base_url(&server.base_url()),
+            &fixture.pair,
+            &fixture.path,
+            &fixture.config.revision,
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        let path = quote_metadata_cache_path(&cache, &fixture.pair, &fixture.config.revision);
+        let mut cached: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        cached["expires_at_epoch_s"] = 0.into();
+        fs::write(&path, serde_json::to_string(&cached).unwrap()).unwrap();
+        collect_adjustment_quote(
+            &Adapter::with_base_url(&server.base_url()),
+            &fixture.pair,
+            &fixture.path,
+            &fixture.config.revision,
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fixture.metadata_calls.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn mixed_quote_reuses_spot_and_perp_metadata() {
+        let (server, fixture) = mixed_setup("1000").await;
+        let cache = fixture.state_dir.join("metadata-cache");
+        for expected in [Decimal::new(50000, 0), Decimal::new(50000, 0)] {
+            let quote = collect_adjustment_quote(
+                &Adapter::with_base_url(&server.base_url()),
+                &fixture.pair,
+                &fixture.path,
+                &fixture.config.revision,
+                Some(&cache),
+            )
+            .await
+            .unwrap();
+            assert_eq!(quote.legs[0].mid, expected);
+            assert_eq!(quote.legs[1].mid, Decimal::new(100, 0));
+        }
+        assert_eq!(fixture.metadata_calls.load(Ordering::SeqCst), 4);
+        let cached: CachedQuoteMarkets = serde_json::from_str(
+            &fs::read_to_string(quote_metadata_cache_path(
+                &cache,
+                &fixture.pair,
+                &fixture.config.revision,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cached.legs[0].book_coin, "@142");
+        assert_eq!(cached.legs[1].book_coin, "xyz:MSTR");
     }
 
     #[test]
@@ -2470,6 +3018,35 @@ mod tests {
         assert_eq!(report.legs[1].status, AdjustmentLegStatus::Filled);
         assert_eq!(report.legs[1].confirmed_qty, Decimal::TEN);
         assert_eq!(exchange.calls(), 1);
+        let preview = run_adjust(&adapter, None, &fixture.request(), false)
+            .await
+            .unwrap();
+        assert_eq!(preview.status, AdjustmentStatus::Preview);
+    }
+
+    #[tokio::test]
+    async fn single_batch_error_rejects_every_leg_with_exchange_reason() {
+        let (server, fixture) = setup(vec![account("250", "-30")]).await;
+        let exchange = server.mock(|when, then| {
+            when.method(httpmock::Method::POST).path("/exchange");
+            then.status(200).body(order_batch(vec![serde_json::json!({
+                "error": "Order price too far from oracle"
+            })]));
+        });
+        let adapter = Adapter::with_base_url(&server.base_url());
+        let report = run_adjust(&adapter, Some(&signer()), &fixture.request(), true)
+            .await
+            .unwrap();
+        assert_eq!(report.status, AdjustmentStatus::Incomplete);
+        assert_eq!(exchange.calls(), 1);
+        for leg in &report.legs {
+            assert_eq!(leg.status, AdjustmentLegStatus::Rejected);
+            assert_eq!(leg.confirmed_qty, Decimal::ZERO);
+            assert_eq!(
+                leg.result.as_deref(),
+                Some("Order price too far from oracle")
+            );
+        }
         let preview = run_adjust(&adapter, None, &fixture.request(), false)
             .await
             .unwrap();

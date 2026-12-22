@@ -35,6 +35,7 @@ def configured(monkeypatch, tmp_path):
     path.write_text(json.dumps(VALID), encoding="utf-8")
     monkeypatch.setenv("HL_APP_PAIRS_CONFIG", str(path))
     monkeypatch.setenv("HL_APP_TRADER_BIN", "/bin/hl")
+    monkeypatch.setenv("HL_APP_METADATA_CACHE_DIR", str(tmp_path / "metadata-cache"))
     pairs.clear_cache()
     quotes.clear_quote_cache()
     yield
@@ -68,6 +69,8 @@ def test_quote_identity_and_success_cache(monkeypatch) -> None:
     assert first["legs"][0]["mid"] == "10"
     assert len(calls) == 1
     assert "adjust-quote" in calls[0]
+    cache_index = calls[0].index("--metadata-cache-dir")
+    assert calls[0][cache_index + 1].endswith("metadata-cache")
     assert "--execute" not in calls[0]
 
 

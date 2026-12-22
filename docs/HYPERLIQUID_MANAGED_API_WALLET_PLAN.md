@@ -274,7 +274,7 @@ GET  /api/v1/hyperliquid/pairs/{pair_id}/adjustments/managed-executions/{request
 4. 有运行中或未知请求时拒绝新执行。轮换和删除同样检查活动请求；`previewed` 可被新版本作废，但不能以旧版本执行。
 5. 原子地把匹配的 `previewed` 请求推进为 `running`，写 `execute_requested` 后提交，再解密私钥。没有配置则拒绝，不回退到其他钱包或全局私钥。
 6. 按第 6.2 节重新核对实时授权；使用 memfd 和继承 fd 调用 `adjust --execute --secret-fd N --state-dir ... --request-id <uuid>`。
-7. Rust 在发送任何订单前，先复核所有待下单腿的完整深度；任一失败则全部不发送。全部通过后，把 request_id、action ID、cloid、两腿意图及配置身份写入现有持久执行状态，将所有待执行腿标为 `pending`，再用同一 nonce 的 `BatchOrder` 提交。响应数量必须匹配，逐腿保存成交、拒绝、部分成交或未知；同批提交不代表原子成交。
+7. Rust 在发送任何订单前，先复核所有待下单腿的完整深度；任一失败则全部不发送。全部通过后，把 request_id、action ID、cloid、两腿意图及配置身份写入现有持久执行状态，将所有待执行腿标为 `pending`。同类资产用同一 nonce 的 `BatchOrder` 提交；Spot–Perp 必须按资产类别分批，前一批未全部成交或结果未知时停止后续发送。响应数量必须匹配，逐腿保存成交、拒绝、部分成交或未知；同批提交不代表原子成交。
 8. 完成后持久化原执行报告、action ID 和结果分类，写 `execute_finished` 并清理运行时缓存。确认尚未发送的授权失败、参数错误或执行器拒绝记为 `failed`；已可能发送但无法确认时才记为 `unknown`。父进程关闭 memfd；子进程结束或强杀后由内核回收剩余 fd。
 9. 请求超时、断线或进程崩溃时状态为 `unknown`，不自动重试、不自动补偿。前端或操作员用原 request_id 查询；Web 重启只把未完成请求标记为未知，不自动恢复发送。
 10. 结果未知时继续阻止该账户的新执行、轮换和删除，直到通过统一核对流程确认订单终局。涉及交易所的核对接口只读，不重新发送订单。`POST .../managed-executions/{request_id}/reconcile` 内部判断未发送、拒单、普通超时和已有成交：无订单标识时核对两腿状态和本地回执，按 `failed/not_sent_confirmed` 结案；有 cloid 时查询订单终局和分页成交，按 `incomplete/exchange_reconciled` 补记实际结果。只要有未终结挂单、身份不符或不完整记录就保持阻塞。

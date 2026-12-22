@@ -20,6 +20,15 @@ interface Release {
 
 const releases: Release[] = [
   {
+    date: '2026-12-22',
+    title: '混合 Pair 按资产类别提交',
+    description: '修复 BTC 现货与 MSTR 永续同批提交被交易所整批拒绝的问题。',
+    changes: [
+      { kind: '安全', text: '同类资产仍使用批量 IOC；Spot–Perp 分批提交，前一批拒单、部分成交或结果未知时停止后续发送。' },
+      { kind: '体验优化', text: '批量预检只返回一个错误时，逐腿展示交易所原始拒单原因，不再误报响应格式无法识别。' },
+    ],
+  },
+  {
     date: '2026-12-16',
     title: '调仓检查流程简化',
     description: '去除页面预检阻塞和重复读取，让临时查询故障不再锁死调仓入口。',
